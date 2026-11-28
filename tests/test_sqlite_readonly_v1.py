@@ -711,3 +711,71 @@ def test_b11c39_m1_every_operational_reader_opts_into_oversized_live_wal():
                 f"{rel_path}:{node.lineno}")
         total_calls += len(calls)
     assert total_calls == 17  # retained_news_read_v1 holds two readers
+
+
+def test_b11c39c_cc1075_fingerprint_snapshot_isolation_zero_shm_created(tmp_path: Path):
+    """CC-1075 regression: _fingerprint() with snapshot_dir creates 0 -shm beside a
+    DB + committed WAL + absent -shm production scenario."""
+    db_path = tmp_path / "prod" / "contentops_daily_app_v1.sqlite3"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # Create a WAL-mode DB with the ContentOps schema tables that _fingerprint reads.
+    writer = sqlite3.connect(str(db_path))
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("PRAGMA wal_autocheckpoint=0")  # prevent auto-checkpoint
+    writer.execute("CREATE TABLE outbox_messages (id INTEGER PRIMARY KEY, destination TEXT)")
+    writer.execute("CREATE TABLE platform_dispatches (id INTEGER PRIMARY KEY)")
+    writer.execute("CREATE TABLE work_items (id INTEGER PRIMARY KEY)")
+    writer.execute("CREATE TABLE operating_controls (singleton_id INTEGER PRIMARY KEY, operating_mode TEXT)")
+    writer.execute("INSERT INTO outbox_messages (id, destination) VALUES (1, 'internal:substack-daily-digest')")
+    writer.execute("INSERT INTO operating_controls (singleton_id, operating_mode) VALUES (1, 'AUTONOMOUS_DEFAULT')")
+    writer.commit()
+    # Uncheckpointed rows stay in the WAL while writer stays open.
+    writer.execute("INSERT INTO outbox_messages (id, destination) VALUES (2, 'test')")
+    writer.commit()
+    # Keep writer open so WAL is not auto-checkpointed on close.
+
+    wal_path = db_path.with_name(db_path.name + "-wal")
+    shm_path = db_path.with_name(db_path.name + "-shm")
+    assert wal_path.is_file() and wal_path.stat().st_size > 0, "WAL must have committed data"
+
+    # Remove -shm to reproduce the exact CC-1075 scenario (absent -shm).
+    # On Windows we must close the writer first to release the -shm lock,
+    # then rewrite wal bytes to simulate committed WAL + absent -shm.
+    wal_bytes = wal_path.read_bytes()
+    writer.close()
+
+    # After close, checkpoint may truncate WAL. Re-create the active-WAL state
+    # by writing WAL content back (simulating a process crash that left WAL + no -shm).
+    if shm_path.exists():
+        shm_path.unlink()
+    if not wal_path.is_file() or wal_path.stat().st_size == 0:
+        wal_path.write_bytes(wal_bytes)
+    assert not shm_path.exists(), "-shm must be absent before the test"
+    assert wal_path.is_file() and wal_path.stat().st_size > 0, "WAL must exist with data"
+
+    db_size = db_path.stat().st_size
+    wal_size = wal_path.stat().st_size
+
+    snapshot_dir = tmp_path / "scratch"
+    snapshot_dir.mkdir()
+
+    # --- FIXED: _fingerprint with snapshot_dir must create 0 -shm beside prod ---
+    prod_dir_before = _dir_snapshot(db_path.parent)
+    fp = digest_1900._fingerprint(db_path, snapshot_dir=snapshot_dir)
+    prod_dir_after = _dir_snapshot(db_path.parent)
+
+    assert not shm_path.exists(), (
+        f"CC-1075 REGRESSION: _fingerprint created -shm beside production DB! "
+        f"Before: {set(prod_dir_before.keys())}, After: {set(prod_dir_after.keys())}"
+    )
+    assert prod_dir_before == prod_dir_after, (
+        "CC-1075 REGRESSION: production directory changed during _fingerprint"
+    )
+
+    # Verify fingerprint includes sidecar tracking fields.
+    assert "shm_exists" in fp, "_fingerprint must track shm_exists"
+    assert "wal_exists" in fp, "_fingerprint must track wal_exists"
+    assert fp["shm_exists"] is False, "shm_exists must be False (absent -shm)"
+    assert fp["wal_exists"] is True, "wal_exists must be True (active WAL)"
+    assert fp["digest_packets"] >= 1, "Must read the committed digest row"

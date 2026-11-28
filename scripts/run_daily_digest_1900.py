@@ -378,14 +378,18 @@ def _first_pending(continued: dict, *, invocation_id: str | None = None) -> dict
     return {}
 
 
-def _fingerprint(store_path: Path) -> dict:
-    stat = store_path.stat()
-    with contextlib.closing(_ro(store_path)) as conn:
+def _fingerprint(store_path: Path, *, snapshot_dir: Path | None = None) -> dict:
+    """Fingerprint a SQLite store including sidecar presence so -shm creation is detected."""
+    st = store_path.stat()
+    shm_path = store_path.with_name(store_path.name + "-shm")
+    wal_path = store_path.with_name(store_path.name + "-wal")
+    with contextlib.closing(_ro(store_path, snapshot_dir=snapshot_dir)) as conn:
         counts = {t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
                   for t in ("outbox_messages", "platform_dispatches", "work_items")}
         digest_rows = conn.execute("SELECT count(*) FROM outbox_messages WHERE destination=?",
                                    ("internal:substack-daily-digest",)).fetchone()[0]
-    return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "rows": counts, "digest_packets": digest_rows}
+    return {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "rows": counts, "digest_packets": digest_rows,
+            "shm_exists": shm_path.is_file(), "wal_exists": wal_path.is_file()}
 
 
 def dry_run(rollout_path: Path, scratch: Path, *, now: datetime | None = None,
@@ -403,10 +407,11 @@ def dry_run(rollout_path: Path, scratch: Path, *, now: datetime | None = None,
     if production.resolve() != PRODUCTION_STORE.resolve():
         raise ValueError("EXACT_PRODUCTION_DIGEST_STORE_REQUIRED")
     copy = scratch / "contentops_daily_app_v1.sqlite3"
-    before = _fingerprint(production)
-    with contextlib.closing(_ro(production)) as source, contextlib.closing(sqlite3.connect(copy)) as target:
+    before = _fingerprint(production, snapshot_dir=scratch)
+    with contextlib.closing(_ro(production, snapshot_dir=scratch)) as source, \
+            contextlib.closing(sqlite3.connect(copy)) as target:
         source.backup(target)
-    copied = _fingerprint(copy)
+    copied = _fingerprint(copy, snapshot_dir=scratch)
     feed_stat = DEFAULT_FEED.stat()
     result = {"item": "CC-143", "mode": "DRY_RUN_COPIED_STORE", "route": profile["route"],
               "driver": profile["driver"], "surface": profile["surface"],
@@ -474,7 +479,7 @@ def dry_run(rollout_path: Path, scratch: Path, *, now: datetime | None = None,
                         "request_path": nxt.get("request_path")} if nxt else None,
                     "next_request_begun": False}
             result["copy_status_after"] = digest_status(store, packet)
-    result["production_after"] = _fingerprint(production)
+    result["production_after"] = _fingerprint(production, snapshot_dir=scratch)
     result["production_unchanged"] = result["production_after"] == before
     result["feed_unchanged"] = DEFAULT_FEED.stat().st_mtime_ns == feed_stat.st_mtime_ns
     result["refused_writes_outside_scratch"] = guard.refused_writes
