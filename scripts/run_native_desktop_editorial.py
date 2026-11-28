@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import stat
 import sys
 import subprocess
 import tempfile
@@ -714,6 +715,7 @@ def with_due_digest(result, rollout_path):
 
 _DESK_SQLITE_MAGIC = b"SQLite format 3\x00"
 _DESK_SQLITE_MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024  # 256 MiB
+_DESK_SQLITE_SNAPSHOT_MARGIN_BYTES = 64 * 1024 * 1024  # 64 MiB headroom above observed db + -wal
 _DESK_SQLITE_SNAPSHOT_RETRIES = 3
 _DESK_SQLITE_RETRY_SLEEP_SECONDS = 0.05
 _DESK_SQLITE_HASH_CHUNK_BYTES = 1024 * 1024
@@ -721,6 +723,74 @@ _DESK_SQLITE_HASH_CHUNK_BYTES = 1024 * 1024
 
 def _desk_sidecar_path(db_path: Path, suffix: str) -> Path:
     return db_path.with_name(db_path.name + suffix)
+
+
+def _desk_snapshot_cap(
+    store_path: str | Path,
+    *,
+    base_max_snapshot_bytes: int | None = None,
+) -> int:
+    """Size the private scratch snapshot cap for the observed source store + active -wal."""
+    base_cap = (
+        _DESK_SQLITE_MAX_SNAPSHOT_BYTES
+        if base_max_snapshot_bytes is None
+        else max(0, int(base_max_snapshot_bytes))
+    )
+    resolved = Path(store_path).resolve(strict=False)
+    db_bytes = 0
+    wal_bytes = 0
+    try:
+        db_st = resolved.stat()
+        if stat.S_ISREG(db_st.st_mode) and db_st.st_size > 0:
+            db_bytes = db_st.st_size
+    except OSError:
+        pass
+    wal_path = _desk_sidecar_path(resolved, "-wal")
+    try:
+        wal_st = wal_path.stat()
+        if stat.S_ISREG(wal_st.st_mode) and wal_st.st_size > 0:
+            wal_bytes = wal_st.st_size
+    except OSError:
+        pass
+    return max(base_cap, db_bytes + wal_bytes + _DESK_SQLITE_SNAPSHOT_MARGIN_BYTES)
+
+
+@contextmanager
+def _desk_read_transaction(conn: sqlite3.Connection):
+    """Pin multi-table reads to one SQLite snapshot even on autocommit connections."""
+    started = False
+    if isinstance(conn, sqlite3.Connection) and not conn.in_transaction:
+        conn.execute("BEGIN DEFERRED")
+        started = True
+    try:
+        if started:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        yield conn
+    finally:
+        if started and conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+
+
+def _read_desk_projection_tables(
+    conn: sqlite3.Connection,
+) -> tuple[
+    list[dict[str, object]],
+    list[dict[str, object]],
+    list[dict[str, object]],
+    list[dict[str, object]],
+    list[dict[str, object]],
+]:
+    """Read all five desk projection tables inside one consistent read transaction."""
+    with _desk_read_transaction(conn):
+        rows = [dict(r) for r in conn.execute("SELECT * FROM outbox_messages ORDER BY rowid")]
+        reviews = [dict(r) for r in conn.execute("SELECT * FROM review_records ORDER BY rowid")]
+        dispatches = [dict(r) for r in conn.execute("SELECT * FROM platform_dispatches ORDER BY rowid")]
+        reconciliations = [dict(r) for r in conn.execute("SELECT * FROM reconciliations ORDER BY rowid")]
+        readiness = [dict(r) for r in conn.execute("SELECT * FROM destination_readiness ORDER BY rowid")]
+    return rows, reviews, dispatches, reconciliations, readiness
 
 
 def _desk_is_hot_rollback_journal(journal_path: Path) -> tuple[bool, int, bool]:
@@ -788,7 +858,7 @@ def _acquire_desk_readonly_sqlite_fallback(
     store_path: str | Path,
     *,
     max_snapshot_bytes: int = _DESK_SQLITE_MAX_SNAPSHOT_BYTES,
-    allow_oversized_live_wal: bool = True,
+    allow_oversized_live_wal: bool = False,
     snapshot_retries: int = _DESK_SQLITE_SNAPSHOT_RETRIES,
 ) -> tuple[sqlite3.Connection, tempfile.TemporaryDirectory[str] | None]:
     resolved = Path(store_path).resolve(strict=False)
@@ -929,7 +999,7 @@ def _open_desk_readonly_sqlite_fallback(
     store_path: str | Path,
     *,
     max_snapshot_bytes: int = _DESK_SQLITE_MAX_SNAPSHOT_BYTES,
-    allow_oversized_live_wal: bool = True,
+    allow_oversized_live_wal: bool = False,
     snapshot_retries: int = _DESK_SQLITE_SNAPSHOT_RETRIES,
 ):
     conn, td = _acquire_desk_readonly_sqlite_fallback(
@@ -939,7 +1009,8 @@ def _open_desk_readonly_sqlite_fallback(
         snapshot_retries=snapshot_retries,
     )
     try:
-        yield conn
+        with _desk_read_transaction(conn):
+            yield conn
     finally:
         try:
             conn.close()
@@ -953,7 +1024,7 @@ def _open_desk_readonly_sqlite(
     store_path: str | Path,
     *,
     max_snapshot_bytes: int = _DESK_SQLITE_MAX_SNAPSHOT_BYTES,
-    allow_oversized_live_wal: bool = True,
+    allow_oversized_live_wal: bool = False,
     snapshot_retries: int = _DESK_SQLITE_SNAPSHOT_RETRIES,
     use_shared_helper: bool = True,
 ):
@@ -961,6 +1032,8 @@ def _open_desk_readonly_sqlite(
 
     Delegates to ``live_contentops.sqlite_readonly_v1.open_readonly_sqlite`` when
     available (``B11 C39``) and otherwise runs the identical built-in stdlib fallback.
+    Every yielded connection runs inside an explicit ``BEGIN DEFERRED`` read
+    transaction so multi-table reads observe one consistent snapshot.
     """
     if use_shared_helper:
         try:
@@ -975,7 +1048,8 @@ def _open_desk_readonly_sqlite(
                 allow_oversized_live_wal=allow_oversized_live_wal,
                 snapshot_retries=snapshot_retries,
             ) as conn:
-                yield conn
+                with _desk_read_transaction(conn):
+                    yield conn
             return
     with _open_desk_readonly_sqlite_fallback(
         store_path,
@@ -1213,12 +1287,13 @@ def main(argv=None):
         from live_contentops.capital_chronicle_report_editorial_workspace_v1 import report_workspace_projection
         profile = json.loads(args.profile.read_bytes())
         # Read-only projection; no migrations, background owner or production binding.
-        with _open_desk_readonly_sqlite(profile["store_path"]) as conn:
-            rows = [dict(r) for r in conn.execute("SELECT * FROM outbox_messages ORDER BY rowid")]
-            reviews = [dict(r) for r in conn.execute("SELECT * FROM review_records ORDER BY rowid")]
-            dispatches = [dict(r) for r in conn.execute("SELECT * FROM platform_dispatches ORDER BY rowid")]
-            reconciliations = [dict(r) for r in conn.execute("SELECT * FROM reconciliations ORDER BY rowid")]
-            readiness = [dict(r) for r in conn.execute("SELECT * FROM destination_readiness ORDER BY rowid")]
+        snapshot_cap = _desk_snapshot_cap(profile["store_path"])
+        with _open_desk_readonly_sqlite(
+            profile["store_path"],
+            max_snapshot_bytes=snapshot_cap,
+            allow_oversized_live_wal=False,
+        ) as conn:
+            rows, reviews, dispatches, reconciliations, readiness = _read_desk_projection_tables(conn)
         projection = report_workspace_projection(rows, review_records=reviews, dispatches=dispatches,
             reconciliations=reconciliations, readiness=readiness)
         from live_contentops.native_newsroom_learning_v1 import learning_context

@@ -68,8 +68,8 @@ def test_c2_claude_sunset_boundary_clock_and_env():
     after = datetime(2026, 12, 4, 0, 0, 0, tzinfo=timezone.utc)
 
     assert editorial.CLAUDE_SUNSET_UTC == at_cutoff
-    assert editorial.claude_sunset_active(before, env={}) is False
-    assert editorial.claude_sunset_active("2026-12-03T16:59:59Z", env={}) is False
+    assert editorial.claude_sunset_active(before, wall_now=before, env={}) is False
+    assert editorial.claude_sunset_active("2026-12-03T16:59:59Z", wall_now=before, env={}) is False
     assert editorial.claude_sunset_active(at_cutoff, env={}) is True
     assert editorial.claude_sunset_active("2026-12-03T17:00:00Z", env={}) is True
     assert editorial.claude_sunset_active(after, env={}) is True

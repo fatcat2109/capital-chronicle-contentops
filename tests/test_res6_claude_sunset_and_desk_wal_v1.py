@@ -646,7 +646,7 @@ def test_desk_sqlite_header_validation_concurrent_mutation_and_b11_c39_delegatio
     assert delegated_calls[0][1] == {
         "row_factory": sqlite3.Row,
         "max_snapshot_bytes": 12345,
-        "allow_oversized_live_wal": True,
+        "allow_oversized_live_wal": False,
         "snapshot_retries": 2,
     }
 
@@ -737,3 +737,248 @@ def test_desk_cli_subcommand_zero_write_wal_and_hot_journal_refusal(tmp_path, mo
     ):
         cli.main(["desk", "--profile", str(hot_profile)])
     assert not (hot_out / "desk" / "workspace.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# CC-1057 M1 & L1 regressions (B1 C49b)
+# ---------------------------------------------------------------------------
+
+
+def test_cc1057_m1_desk_cli_oversized_wal_uses_sized_snapshot_zero_shm_and_consistent_tables(
+    tmp_path, monkeypatch, capsys
+):
+    cli = _load_editorial_cli("run_native_desktop_editorial_cc1057_m1_desk")
+    from live_contentops import capital_chronicle_report_editorial_workspace_v1 as workspace
+    from live_contentops import native_newsroom_learning_v1 as learning
+
+    # Build an active WAL store containing committed WAL rows, then stage a clean source
+    # directory holding ONLY (db, -wal) with NO -shm sidecar (exact CC-1057 M1 fixture).
+    build_dir = tmp_path / "build_wal"
+    src_dir = tmp_path / "src_wal_no_shm"
+    build_dir.mkdir(parents=True)
+    src_dir.mkdir(parents=True)
+    build_db = build_dir / "state.sqlite3"
+    src_db = src_dir / "state.sqlite3"
+
+    writer = sqlite3.connect(str(build_db))
+    try:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        _create_desk_tables(writer)
+        writer.execute("INSERT INTO outbox_messages VALUES ('ob1', '{\"v\":1}')")
+        writer.execute("INSERT INTO review_records VALUES ('rv1', '{\"v\":1}')")
+        writer.commit()
+        build_wal = build_db.with_name(build_db.name + "-wal")
+        assert build_wal.is_file() and build_wal.stat().st_size > 0
+        shutil.copy2(build_db, src_db)
+        shutil.copy2(build_wal, src_db.with_name(src_db.name + "-wal"))
+    finally:
+        writer.close()
+
+    assert sorted(p.name for p in src_dir.iterdir()) == ["state.sqlite3", "state.sqlite3-wal"]
+    before_no_shm = _dir_fingerprint(src_dir)
+
+    # Simulate a production-sized DB exceeding the base 256 MiB snapshot cap by shrinking the base cap.
+    monkeypatch.setattr(cli, "_DESK_SQLITE_MAX_SNAPSHOT_BYTES", 1024)
+    assert src_db.stat().st_size + src_db.with_name(src_db.name + "-wal").stat().st_size > 1024
+
+    # Default direct _open_desk_readonly_sqlite under tiny explicit cap fails closed with 0 -shm created.
+    with pytest.raises(sqlite3.OperationalError, match="SQLITE_ACTIVE_WAL_SNAPSHOT_LIMIT_EXCEEDED"):
+        with cli._open_desk_readonly_sqlite(src_db, max_snapshot_bytes=1024):
+            pytest.fail("Default desk opener must refuse oversized live WAL rather than create -shm")
+    assert sorted(p.name for p in src_dir.iterdir()) == ["state.sqlite3", "state.sqlite3-wal"]
+    assert _dir_fingerprint(src_dir) == before_no_shm
+
+    seen: dict[str, int] = {}
+
+    def _capture_projection(rows, *, review_records, dispatches, reconciliations, readiness):
+        seen["rows"] = len(rows)
+        seen["reviews"] = len(review_records)
+        seen["dispatches"] = len(dispatches)
+        seen["reconciliations"] = len(reconciliations)
+        seen["readiness"] = len(readiness)
+        return {"audience_learning": {}, "native_edition": []}
+
+    monkeypatch.setattr(workspace, "report_workspace_projection", _capture_projection)
+    monkeypatch.setattr(learning, "learning_context", lambda *_args, **_kwargs: {"sample_count": 0})
+    monkeypatch.setattr(cli.subprocess, "run", lambda *_args, **_kwargs: types.SimpleNamespace(returncode=0))
+
+    # Exercise `desk` CLI on the (db, -wal)-only store under reduced base cap:
+    # must dynamically size max_snapshot_bytes, take private scratch snapshot, read committed WAL
+    # rows (1, 1), create ZERO -shm sidecar, and preserve source manifest & SHA-256 bit-exact.
+    out_root = tmp_path / "desk_out_no_shm"
+    profile_path = tmp_path / "profile_no_shm.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "store_path": str(src_db),
+                "published_memory_store": str(src_db),
+                "editorial_output_root": str(out_root),
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli.main(["desk", "--profile", str(profile_path)]) == 0
+    assert seen == {"rows": 1, "reviews": 1, "dispatches": 0, "reconciliations": 0, "readiness": 0}
+    assert sorted(p.name for p in src_dir.iterdir()) == ["state.sqlite3", "state.sqlite3-wal"]
+    assert _dir_fingerprint(src_dir) == before_no_shm
+    assert not src_db.with_name(src_db.name + "-shm").exists()
+    capsys.readouterr()
+
+    # Now verify cross-table consistency under an active intervening two-table writer during `desk`
+    # while base cap stays reduced to 1024 B: desk reads private snapshot -> (1, 1), never torn (1, 2).
+    live_dir = tmp_path / "live_intervening"
+    live_dir.mkdir(parents=True)
+    live_db = live_dir / "state.sqlite3"
+    live_writer = sqlite3.connect(str(live_db), isolation_level=None)
+    try:
+        assert live_writer.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+        live_writer.execute("PRAGMA wal_autocheckpoint=0")
+        _create_desk_tables(live_writer)
+        live_writer.execute("BEGIN")
+        live_writer.execute("INSERT INTO outbox_messages VALUES ('ob1', '{\"v\":1}')")
+        live_writer.execute("INSERT INTO review_records VALUES ('rv1', '{\"v\":1}')")
+        live_writer.execute("COMMIT")
+
+        orig_read = cli._read_desk_projection_tables
+
+        def _read_with_intervening_commit(conn):
+            with cli._desk_read_transaction(conn):
+                rows = [dict(r) for r in conn.execute("SELECT * FROM outbox_messages ORDER BY rowid")]
+                # Intervening writer commits a coordinated two-table change mid-desk-read.
+                live_writer.execute("BEGIN IMMEDIATE")
+                live_writer.execute("INSERT INTO outbox_messages VALUES ('ob2', '{\"v\":2}')")
+                live_writer.execute("INSERT INTO review_records VALUES ('rv2', '{\"v\":2}')")
+                live_writer.execute("COMMIT")
+                reviews = [dict(r) for r in conn.execute("SELECT * FROM review_records ORDER BY rowid")]
+                dispatches = [dict(r) for r in conn.execute("SELECT * FROM platform_dispatches ORDER BY rowid")]
+                reconciliations = [dict(r) for r in conn.execute("SELECT * FROM reconciliations ORDER BY rowid")]
+                readiness = [dict(r) for r in conn.execute("SELECT * FROM destination_readiness ORDER BY rowid")]
+            return rows, reviews, dispatches, reconciliations, readiness
+
+        monkeypatch.setattr(cli, "_read_desk_projection_tables", _read_with_intervening_commit)
+        live_profile = tmp_path / "profile_live.json"
+        live_out = tmp_path / "desk_out_live"
+        live_profile.write_text(
+            json.dumps(
+                {
+                    "store_path": str(live_db),
+                    "published_memory_store": str(live_db),
+                    "editorial_output_root": str(live_out),
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert cli.main(["desk", "--profile", str(live_profile)]) == 0
+        assert (seen["rows"], seen["reviews"]) == (1, 1)
+
+        # Next desk read observes the newly committed WAL rows (2, 2) consistently.
+        monkeypatch.setattr(cli, "_read_desk_projection_tables", orig_read)
+        assert cli.main(["desk", "--profile", str(live_profile)]) == 0
+        assert (seen["rows"], seen["reviews"]) == (2, 2)
+    finally:
+        live_writer.close()
+
+
+@pytest.mark.parametrize("use_shared_helper", [False, True])
+def test_cc1057_m1_explicit_oversized_live_wal_read_transaction_prevents_torn_reads(
+    tmp_path, use_shared_helper
+):
+    cli = _load_editorial_cli("run_native_desktop_editorial_cc1057_m1_tx")
+    db_path = tmp_path / f"oversized_tx_{use_shared_helper}.sqlite3"
+
+    writer = sqlite3.connect(str(db_path), isolation_level=None)
+    try:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        _create_desk_tables(writer)
+        writer.execute("BEGIN")
+        writer.execute("INSERT INTO outbox_messages VALUES ('ob1', '{\"v\":1}')")
+        writer.execute("INSERT INTO review_records VALUES ('rv1', '{\"v\":1}')")
+        writer.execute("COMMIT")
+
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            with cli._open_desk_readonly_sqlite(
+                db_path,
+                max_snapshot_bytes=1,
+                allow_oversized_live_wal=True,
+                use_shared_helper=use_shared_helper,
+            ) as conn:
+                assert conn.in_transaction is True
+                c1 = conn.execute("SELECT COUNT(*) FROM outbox_messages").fetchone()[0]
+                # Commit a two-table update mid-read while the explicit oversized live WAL reader is open.
+                writer.execute("BEGIN IMMEDIATE")
+                writer.execute("INSERT INTO outbox_messages VALUES ('ob2', '{\"v\":2}')")
+                writer.execute("INSERT INTO review_records VALUES ('rv2', '{\"v\":2}')")
+                writer.execute("COMMIT")
+                c2 = conn.execute("SELECT COUNT(*) FROM review_records").fetchone()[0]
+                assert (c1, c2) == (1, 1)
+
+        # Fresh read after closing the first transaction sees the committed (2, 2) state cleanly.
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            with cli._open_desk_readonly_sqlite(
+                db_path,
+                max_snapshot_bytes=1,
+                allow_oversized_live_wal=True,
+                use_shared_helper=use_shared_helper,
+            ) as conn2:
+                rows, reviews, *_ = cli._read_desk_projection_tables(conn2)
+                assert (len(rows), len(reviews)) == (2, 2)
+    finally:
+        writer.close()
+
+
+def test_cc1057_l1_standalone_sunset_predicate_agrees_with_binding_wrapper_at_boundary(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv(editorial.CLAUDE_SUNSET_ENV, raising=False)
+    earlier = "2026-12-01T12:00:00Z"
+    pre_boundary = datetime(2026, 12, 3, 16, 59, 59, tzinfo=timezone.utc)
+    at_boundary = datetime(2026, 12, 3, 17, 0, 0, tzinfo=timezone.utc)
+
+    class _BoundaryDatetime(datetime):
+        _fixed = at_boundary
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls._fixed if tz is None else cls._fixed.astimezone(tz)
+
+    monkeypatch.setattr(editorial, "datetime", _BoundaryDatetime)
+
+    # At exact sunset boundary (2026-12-03T17:00:00Z), passing an earlier cutoff alone MUST
+    # activate sunset in BOTH standalone predicate and binding wrapper.
+    assert editorial.claude_sunset_active(earlier, env={}) is True
+    assert editorial.claude_sunset_active(None, env={}) is True
+    with pytest.raises(ValueError, match=editorial.CLAUDE_EDITORIAL_AGENT_RETIRED):
+        editorial.assert_new_editorial_agent_allowed("claude", now=earlier, env={})
+
+    # Explicit pre-boundary wall_now makes BOTH agree on pre-sunset acceptance.
+    assert editorial.claude_sunset_active(earlier, wall_now=pre_boundary, env={}) is False
+    assert (
+        editorial.assert_new_editorial_agent_allowed("claude", now=earlier, wall_now=pre_boundary, env={})
+        == "claude"
+    )
+
+    # Historical pre-sunset binding replay in NativeDesktopTurn remains intact at/after the boundary.
+    store = ContentOpsDurableStore(tmp_path / "hist_l1.sqlite3")
+    run = "hist-l1-replay"
+    work = "cc-opportunity-" + sha256_of(run)
+    store.create_work_item(story_id=work, work_item_id=work, title="hist", target_surface="CONTENTOPS_EDITORIAL_ONLY")
+    binding = {"run_id": run, "output_dir": str(tmp_path), "editorial_agent": "claude", "cutoff_utc": earlier}
+    store.register_outbox_message(
+        message_id="native-operation-binding-" + sha256_of(run),
+        work_item_id=work,
+        destination="internal:native-desktop-editorial",
+        payload=canonical_bytes(binding).decode("utf-8"),
+        status="EDITORIAL_INTERNAL",
+    )
+    turn = editorial.NativeDesktopTurn(store, run_id=run, output_dir=tmp_path, owner_manual_validation=True)
+    assert turn.editorial_agent == "claude"
+
+    # 1 second before boundary: standalone predicate and binding wrapper agree on pre-sunset False / "claude".
+    _BoundaryDatetime._fixed = pre_boundary
+    assert editorial.claude_sunset_active(earlier, env={}) is False
+    assert editorial.claude_sunset_active(None, env={}) is False
+    assert editorial.assert_new_editorial_agent_allowed("claude", now=earlier, env={}) == "claude"

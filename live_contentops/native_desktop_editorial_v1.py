@@ -100,20 +100,21 @@ def claude_sunset_active(
 ) -> bool:
     """True when the CC-855 Claude sunset is active (explicit flag/env or UTC clock >= 2026-12-03T17:00:00Z).
 
-    When ``wall_now`` is supplied alongside ``now``, sunset is active whenever
-    ``max(wall_now, now) >= CLAUDE_SUNSET_UTC`` so a backdated cutoff cannot
-    mask a post-sunset wall clock.
+    Always evaluates ``max(wall_now, now)`` against ``CLAUDE_SUNSET_UTC`` (with
+    ``wall_now`` defaulting to live UTC wall time ``datetime.now(timezone.utc)``
+    when omitted) so a backdated cutoff cannot mask a post-sunset wall clock and
+    this standalone predicate agrees identically with ``assert_new_editorial_agent_allowed``.
+    Historical binding replay checks recorded ``cutoff_utc`` directly and remains
+    a distinct operation.
     """
     if force:
         return True
     if env is not None and str(env.get(CLAUDE_SUNSET_ENV, "")).strip().lower() in {"1", "true", "yes", "on"}:
         return True
-    if wall_now is not None:
-        wall_moment = _parse_utc_moment(wall_now)
-        if now is None:
-            return wall_moment >= CLAUDE_SUNSET_UTC
-        return max(wall_moment, _parse_utc_moment(now)) >= CLAUDE_SUNSET_UTC
-    return _parse_utc_moment(now) >= CLAUDE_SUNSET_UTC
+    wall_moment = _parse_utc_moment(wall_now)
+    if now is None:
+        return wall_moment >= CLAUDE_SUNSET_UTC
+    return max(wall_moment, _parse_utc_moment(now)) >= CLAUDE_SUNSET_UTC
 
 
 def assert_new_editorial_agent_allowed(
