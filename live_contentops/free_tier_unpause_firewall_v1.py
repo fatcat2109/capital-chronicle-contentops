@@ -296,10 +296,38 @@ _UNSAFE_URL_FIELD_SCHEME_RE = re.compile(
     re.I,
 )
 _ANY_URL_SCHEME_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9+.-]*)\s*:")
+_UNSAFE_URL_SCHEMES = (
+    "javascript",
+    "vbscript",
+    "data",
+    "blob",
+    "file",
+    "ftp",
+    "ftps",
+    "sftp",
+    "ws",
+    "wss",
+)
+_IANA_MIME_TOP = (
+    "text",
+    "image",
+    "audio",
+    "video",
+    "application",
+    "font",
+    "multipart",
+    "model",
+    "message",
+    "example",
+)
+_IANA_MIME_TOP_RE = r"(?:" + "|".join(_IANA_MIME_TOP) + r"|x-[a-z0-9.+-]+)"
+_UNSAFE_URL_SCHEMES_RE = r"(?:" + "|".join(_UNSAFE_URL_SCHEMES) + r")"
 _UNSAFE_INLINE_URL_SCHEME_RE = re.compile(
     r"(?<![A-Za-z0-9+.-])(?:javascript|vbscript|blob)\s*:"
-    r"|(?<![A-Za-z0-9+.-])data\s*:\s*(?:[a-z0-9.+-]+/[a-z0-9.+-]+|;base64)"
-    r"|(?:href|src)\s*=\s*[\"']?\s*(?:javascript|vbscript|data|blob|file|ftp|ftps|sftp|ws|wss)\s*:",
+    rf"|(?<![A-Za-z0-9+.-])data:(?:{_IANA_MIME_TOP_RE}/[a-z0-9.+-]+|(?:;[a-z0-9.+-]+=[a-z0-9._+-]+)*(?:;base64|,))"
+    rf"|(?<![A-Za-z0-9+.-])data\s*:\s*(?:{_IANA_MIME_TOP_RE}/[a-z0-9.+-]+\s*[;,]|(?:;\s*[a-z0-9.+-]+\s*=\s*[a-z0-9._+-]+\s*)*;\s*base64|(?:;\s*[a-z0-9.+-]+\s*=\s*[a-z0-9._+-]+\s*)+,)"
+    rf"|\b(?:href|src)\s*=\s*[\"']?\s*{_UNSAFE_URL_SCHEMES_RE}\s*:"
+    rf"|\]\(\s*<?\s*{_UNSAFE_URL_SCHEMES_RE}\s*:",
     re.I,
 )
 
@@ -308,21 +336,59 @@ def _ctrl_split_token(word: str) -> str:
     return r"[\t\r\n]*".join(re.escape(ch) for ch in word)
 
 
+_IANA_MIME_TOP_CTRL_RE = (
+    r"(?:"
+    + "|".join(_ctrl_split_token(t) for t in _IANA_MIME_TOP)
+    + r"|"
+    + _ctrl_split_token("x-")
+    + r"[a-z0-9.+-](?:[\t\r\n]*[a-z0-9.+-])*)"
+)
+_MIME_SUBTYPE_CTRL_RE = r"[a-z0-9.+-](?:[\t\r\n]*[a-z0-9.+-])*"
+_MIME_PARAM_CTRL_RE = (
+    r";[\t\r\n]*[a-z0-9.+-](?:[\t\r\n]*[a-z0-9.+-])*[\t\r\n]*="
+    r"[\t\r\n]*[a-z0-9._+-](?:[\t\r\n]*[a-z0-9._+-])*[\t\r\n]*"
+)
+_MIME_PARAM_WS_CTRL_RE = (
+    r";\s*[a-z0-9.+-](?:[\t\r\n]*[a-z0-9.+-])*\s*="
+    r"\s*[a-z0-9._+-](?:[\t\r\n]*[a-z0-9._+-])*\s*"
+)
+_UNSAFE_URL_SCHEMES_CTRL_RE = (
+    r"(?:" + "|".join(_ctrl_split_token(s) for s in _UNSAFE_URL_SCHEMES) + r")"
+)
 _UNSAFE_INLINE_URL_SCHEME_CTRL_RE = re.compile(
     r"(?<![A-Za-z0-9+.-])(?:"
     + "|".join(_ctrl_split_token(s) for s in ("javascript", "vbscript", "blob"))
     + r")\s*:"
     + r"|(?<![A-Za-z0-9+.-])"
     + _ctrl_split_token("data")
-    + r"\s*:\s*(?:[a-z0-9.+\t\r\n-]+/[a-z0-9.+\t\r\n-]+|;"
+    + r"[\t\r\n]*:[\t\r\n]*(?:"
+    + _IANA_MIME_TOP_CTRL_RE
+    + r"[\t\r\n]*/[\t\r\n]*"
+    + _MIME_SUBTYPE_CTRL_RE
+    + r"|(?:"
+    + _MIME_PARAM_CTRL_RE
+    + r")*(?:;[\t\r\n]*"
     + _ctrl_split_token("base64")
-    + r")"
-    + r"|(?:href|src)\s*=\s*[\"']?\s*(?:"
-    + "|".join(
-        _ctrl_split_token(s)
-        for s in ("javascript", "vbscript", "data", "blob", "file", "ftp", "ftps", "sftp", "ws", "wss")
-    )
-    + r")\s*:",
+    + r"|,))"
+    + r"|(?<![A-Za-z0-9+.-])"
+    + _ctrl_split_token("data")
+    + r"\s*:\s*(?:"
+    + _IANA_MIME_TOP_CTRL_RE
+    + r"[\t\r\n]*/[\t\r\n]*"
+    + _MIME_SUBTYPE_CTRL_RE
+    + r"\s*[;,]|(?:"
+    + _MIME_PARAM_WS_CTRL_RE
+    + r")*;\s*"
+    + _ctrl_split_token("base64")
+    + r"|(?:"
+    + _MIME_PARAM_WS_CTRL_RE
+    + r")+,)"
+    + r"|\b(?:href|src)\s*=\s*[\"']?\s*"
+    + _UNSAFE_URL_SCHEMES_CTRL_RE
+    + r"\s*:"
+    + r"|\]\(\s*<?\s*"
+    + _UNSAFE_URL_SCHEMES_CTRL_RE
+    + r"\s*:",
     re.I,
 )
 
@@ -792,7 +858,7 @@ _HTML_INLINE_TAG_RE = re.compile(
     r"wbr|a|font|abbr|cite|q|time|label|bdi|bdo|ruby|rt|rp|big|tt|kbd|samp|var|dfn|data)\b[^>]*>",
     re.I,
 )
-_MD_LINK_UNWRAP_RE = re.compile(r"\[([^\]\n]+)\]\([^)\n]+\)")
+_MD_LINK_UNWRAP_RE = re.compile(r"\[([^\]\n]+)\]\((?:[^()\n]|\([^()\n]*\))+\)")
 _MD_EMPHASIS_STRIP_RE = re.compile(r"\*\*|__|~~|[`*]")
 _MD_PAIRED_UNDERSCORE_RE = re.compile(r"(?<!\w)_([^_\n]+)_(?!\w)")
 _CAMEL_BOUNDARY_1_RE = re.compile(r"([a-z0-9])([A-Z])")
@@ -955,7 +1021,15 @@ def _validate_host_path(
             invalid_code,
             violations=[{"code": invalid_code, "location": location, "detail": "windows_unc_or_device_prefix_forbidden"}],
         )
-    body = raw_str[2:] if len(raw_str) >= 2 and raw_str[0].isalpha() and raw_str[1] == ":" else raw_str
+    if len(raw_str) >= 2 and raw_str[0].isascii() and raw_str[0].isalpha() and raw_str[1] == ":":
+        if len(raw_str) == 2 or raw_str[2] not in ("\\", "/"):
+            raise FreeTierFirewallError(
+                invalid_code,
+                violations=[{"code": invalid_code, "location": location, "detail": "windows_drive_relative_path_forbidden"}],
+            )
+        body = raw_str[2:]
+    else:
+        body = raw_str
     if ":" in body:
         raise FreeTierFirewallError(
             invalid_code,

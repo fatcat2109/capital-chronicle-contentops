@@ -2555,3 +2555,148 @@ def test_c24b_rule_a4_clean_journalism_zero_false_positives():
             require_notice=True,
         )
         assert res["status"] == "PASS", f"Unexpected FP on: {prose!r}"
+
+
+# ---------------------------------------------------------------------------
+# Cycle #24c Surgical FF Fix Regressions
+# (CC-1059 FX Prose FP + Empty-MIME data:, Bypass + B16C24b-L1 & B16C24b-L3)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("clean_fx_prose", [
+    "Data: EUR/USD settled near 1.0550.",
+    "Data: EUR/USD, USD/JPY, and gold settled higher.",
+    "Data: USD/JPY climbed toward 154.00 on wider spreads.",
+    "Data: XAU/USD held near 2,650 after CPI.",
+    "Macro data: WTI/Brent spread narrowed in NY trade.",
+    "Data: 2026/2027 fiscal estimates remain unchanged.",
+    "Capital Chronicle daily note.\nData: EUR/USD settled near 1.0550.",
+    "Data:\nEUR/USD settled near 1.0550.",
+    "Market data: Q3/Q4 growth held steady.",
+    "Data: text/voice sentiment rose in November.",
+    "Data: 10-year Treasury yields rose.",
+])
+def test_c24c_cc1059_benign_fx_and_macro_prose_zero_false_positives(clean_fx_prose: str):
+    """CC-1059: ordinary FX/macro 'Data: <pair>' prose passes inline URL scheme & full outbound firewall."""
+    assert fw._has_unsafe_inline_url_scheme(clean_fx_prose) is False
+    payload = _clean_outbound_payload(
+        text=f"{clean_fx_prose}\n\n{PUBLIC_NOTICE}\n{CONFLICTS_NOTICE}",
+    )
+    res = fw.verify_outbound_free_payload(
+        payload,
+        now_utc=DEC15_OPEN_UTC,
+        destination="substack",
+        require_notice=True,
+    )
+    assert res["status"] == "PASS", f"Unexpected FP on benign FX/macro prose: {clean_fx_prose!r}"
+
+
+@pytest.mark.parametrize("hostile_inline", [
+    "Load data:text/html,<script>alert(1)</script>.",
+    "Load data:text/html",
+    "Load data:image/svg+xml,<svg onload=alert(1)>",
+    "Load data:application/javascript,alert(1)",
+    "Load data:x-custom/html,hi",
+    "Load data:;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
+    "Load data:;charset=utf-8,<script>alert(1)</script>",
+    "See data:,<script>alert(1)</script>",
+    "See da\tta:,<script>alert(1)</script>",
+    "See da\tta:text/html,<script>alert(1)</script>",
+    "See da\tta:;ba\tse64",
+    "Load data: text/html,<script>alert(1)</script>",
+    "Load data: text/html;base64,PHNjcmlwdD4=",
+    "Load data: ;base64,PHNjcmlwdD4=",
+    '<a href="data:EUR/USD">EUR/USD</a>',
+    '<img src="data:EUR/USD">',
+    '<a href="da\tta:EUR/USD">EUR/USD</a>',
+    "[click](data:EUR/USD)",
+    "[click](<data:EUR/USD>)",
+    "[click](da\tta:text/html,hi)",
+    "[click](da\tta:EUR/USD)",
+    "Click java\tscript:alert(1) now.",
+    "Click vb\tscript:msgbox(1) now.",
+    "Open blob:https://example.com/12345",
+])
+def test_c24c_cc1059_hostile_inline_data_and_link_schemes_blocked(hostile_inline: str):
+    """CC-1059 + Cycle #109: RFC 2397 data:,/MIME/base64, HTML href/src, and Markdown link targets fail closed."""
+    assert fw._has_unsafe_inline_url_scheme(hostile_inline) is True
+    payload = _clean_outbound_payload(body=hostile_inline)
+    with pytest.raises(fw.FreeTierFirewallError) as exc_info:
+        fw.verify_cc024_commercial_firewall(payload)
+    codes = {v["code"] for v in exc_info.value.violations}
+    assert "CC024_UNSAFE_URL_SCHEME_FORBIDDEN" in codes, f"Got {codes} for {hostile_inline!r}"
+
+
+@pytest.mark.parametrize("bad_url_field", [
+    "data:EUR/USD",
+    "data:text/html,hi",
+    "da\tta:text/html,hi",
+    "data:,hello",
+])
+def test_c24c_cc1059_url_valued_fields_remain_strictly_blocked(bad_url_field: str):
+    """CC-1059: URL-valued fields preserve strict scheme rejection including data:EUR/USD and data:,hello."""
+    for field_name in ("canonical_url", "url", "href"):
+        payload = _clean_outbound_payload(**{field_name: bad_url_field})
+        with pytest.raises(fw.FreeTierFirewallError) as exc_info:
+            fw.verify_cc024_commercial_firewall(payload)
+        codes = {v["code"] for v in exc_info.value.violations}
+        assert "CC024_UNSAFE_URL_SCHEME_FORBIDDEN" in codes, f"Got {codes} for {field_name}={bad_url_field!r}"
+
+
+def test_c24c_l1_balanced_parenthesis_markdown_links_unwrapped_cleanly():
+    """B16C24b-L1: balanced-parenthesis Markdown link URLs unwrap cleanly without trailing ')' bypass."""
+    # Hostile paywall / CC-024 copy split across balanced-paren Markdown links MUST fail closed.
+    for bad_md in (
+        "For [paid](https://example.com/a_(b)) subscribers only.",
+        "[Upgrade](https://example.com/a_(b)) to [paid](https://example.com/c_(d)_(e)) for full access.",
+        "Read [our note](https://checkout.stripe.com/pay/a_(b)) now.",
+    ):
+        with pytest.raises(fw.FreeTierFirewallError, match="FREE_ONLY_PAYWALL_MARKER_FORBIDDEN"):
+            fw.verify_free_only_mode(_clean_outbound_payload(body=bad_md), now_utc=DEC15_OPEN_UTC)
+
+    with pytest.raises(fw.FreeTierFirewallError, match="CC024_OCC_OR_YAHOO_GEX_FORBIDDEN"):
+        fw.verify_cc024_commercial_firewall(
+            _clean_outbound_payload(body="Close data from [Yahoo](https://example.com/ref_(2026)) Finance.")
+        )
+
+    # Clean balanced-parenthesis Wikipedia-style link passes with zero false positives.
+    clean_md = _clean_outbound_payload(
+        text=(
+            "Read [CPI methodology](https://en.wikipedia.org/wiki/Consumer_price_index_(United_States)) for details."
+            f"\n\n{PUBLIC_NOTICE}\n{CONFLICTS_NOTICE}"
+        )
+    )
+    assert fw.verify_outbound_free_payload(
+        clean_md, now_utc=DEC15_OPEN_UTC, destination="substack", require_notice=True
+    )["status"] == "PASS"
+
+
+def test_c24c_l3_windows_drive_relative_paths_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """B16C24b-L3: Windows drive-relative paths (e.g. C:manifest.json, C:foo, C:) fail closed even when cwd matches."""
+    man_dir = tmp_path / "man_c24c"
+    man_dir.mkdir()
+    mpath = man_dir / "manifest.json"
+    mpath.write_text(json.dumps(_valid_dec15_pause_manifest()) + "\n", encoding="utf-8")
+    _write_jsonl(man_dir / "chain.jsonl", _build_arena_chain_records(1))
+    ctrl_ok = tmp_path / "ctrl_c24c"
+    ctrl_ok.mkdir()
+
+    monkeypatch.chdir(man_dir)
+    drive_prefix = f"{man_dir.drive}" if man_dir.drive else "C:"
+    drive_rel_paths = [
+        f"{drive_prefix}manifest.json",
+        f"{drive_prefix}chain.jsonl",
+        "C:foo",
+        "c:sub\\manifest.json",
+        "C:",
+        "D:../manifest.json",
+    ]
+    for bad_path in drive_rel_paths:
+        with pytest.raises(fw.FreeTierFirewallError, match="CONTROL_DIR_INVALID"):
+            fw.verify_pause_manifest_for_dec15_unpause(mpath, now_utc=DEC15_OPEN_UTC, control_dir=bad_path)
+        with pytest.raises(fw.FreeTierFirewallError, match="CONTROL_DIR_INVALID"):
+            fw.verify_zero_claude_and_agy_dependencies(now_utc=DEC15_OPEN_UTC, control_dir=bad_path)
+        with pytest.raises(fw.FreeTierFirewallError, match="PAUSE_MANIFEST_PATH_INVALID"):
+            fw.verify_pause_manifest_for_dec15_unpause(bad_path, now_utc=DEC15_OPEN_UTC, control_dir=ctrl_ok)
+        with pytest.raises(fw.FreeTierFirewallError, match="TRACK_RECORD_CHAIN_PATH_INVALID"):
+            fw.verify_day1_hash_chain(bad_path)
