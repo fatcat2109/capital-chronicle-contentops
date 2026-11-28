@@ -37,6 +37,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -178,10 +179,13 @@ def _extract_scheduled_stamp(native_invocation_id: str) -> str | None:
 
 
 def _ro(path: Path, *, snapshot_dir: Path | None = None,
-        allow_oversized_live_wal: bool = True) -> sqlite3.Connection:
-    from live_contentops.sqlite_readonly_v1 import connect_readonly_sqlite
+        allow_oversized_live_wal: bool = True,
+        max_snapshot_bytes: int | None = None) -> sqlite3.Connection:
+    from live_contentops.sqlite_readonly_v1 import DEFAULT_MAX_SNAPSHOT_BYTES, connect_readonly_sqlite
 
+    cap = DEFAULT_MAX_SNAPSHOT_BYTES if max_snapshot_bytes is None else max_snapshot_bytes
     return connect_readonly_sqlite(path, timeout=30.0, row_factory=None,
+                                   max_snapshot_bytes=cap,
                                    allow_oversized_live_wal=allow_oversized_live_wal,
                                    snapshot_dir=snapshot_dir)
 
@@ -378,14 +382,81 @@ def _first_pending(continued: dict, *, invocation_id: str | None = None) -> dict
     return {}
 
 
-def _fingerprint(store_path: Path) -> dict:
-    stat = store_path.stat()
-    with contextlib.closing(_ro(store_path)) as conn:
-        counts = {t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
-                  for t in ("outbox_messages", "platform_dispatches", "work_items")}
-        digest_rows = conn.execute("SELECT count(*) FROM outbox_messages WHERE destination=?",
-                                   ("internal:substack-daily-digest",)).fetchone()[0]
-    return {"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "rows": counts, "digest_packets": digest_rows}
+_SQLITE_FS_SUFFIXES = ("", "-wal", "-shm", "-journal")
+_DRY_RUN_SNAPSHOT_MARGIN_BYTES = 64 * 1024 * 1024  # 64 MiB headroom above observed store + sidecars
+
+
+def _fs_entry_fingerprint(path: Path) -> dict:
+    """Pure lstat() snapshot of a SQLite database file or sidecar without opening SQLite."""
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return {"exists": False}
+    except OSError as exc:
+        return {"exists": None, "error": type(exc).__name__}
+    file_attrs = int(getattr(st, "st_file_attributes", 0))
+    return {
+        "exists": True,
+        "is_regular": stat.S_ISREG(st.st_mode),
+        "is_link": stat.S_ISLNK(st.st_mode),
+        "is_reparse": bool(file_attrs & reparse_attr),
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+    }
+
+
+def _fs_fingerprint(store_path: Path) -> dict:
+    """Pure lstat() fingerprint of a SQLite store and all sidecars (db, -wal, -shm, -journal)."""
+    resolved = Path(store_path).resolve(strict=False)
+    entries = {
+        (suffix or "db"): _fs_entry_fingerprint(resolved.with_name(resolved.name + suffix))
+        for suffix in _SQLITE_FS_SUFFIXES
+    }
+    db_entry = entries["db"]
+    return {
+        "size": db_entry.get("size"),
+        "mtime_ns": db_entry.get("mtime_ns"),
+        "files": entries,
+    }
+
+
+def _dry_run_snapshot_cap(fs_fingerprint: dict) -> int:
+    """Size the private scratch snapshot cap for the observed source store + sidecars."""
+    from live_contentops.sqlite_readonly_v1 import DEFAULT_MAX_SNAPSHOT_BYTES
+
+    total_bytes = sum(
+        int(entry["size"])
+        for entry in (fs_fingerprint.get("files") or {}).values()
+        if entry.get("exists")
+        and entry.get("is_regular")
+        and isinstance(entry.get("size"), int)
+        and entry["size"] > 0
+    )
+    return max(int(DEFAULT_MAX_SNAPSHOT_BYTES), total_bytes + _DRY_RUN_SNAPSHOT_MARGIN_BYTES)
+
+
+def _row_counts(conn: sqlite3.Connection) -> tuple[dict[str, int], int]:
+    counts = {t: conn.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
+              for t in ("outbox_messages", "platform_dispatches", "work_items")}
+    digest_rows = conn.execute("SELECT count(*) FROM outbox_messages WHERE destination=?",
+                               ("internal:substack-daily-digest",)).fetchone()[0]
+    return counts, digest_rows
+
+
+def _fingerprint(store_path: Path, *, snapshot_dir: Path | None = None) -> dict:
+    fs = _fs_fingerprint(store_path)
+    snapshot_cap = _dry_run_snapshot_cap(fs)
+    with contextlib.closing(
+        _ro(
+            store_path,
+            snapshot_dir=snapshot_dir,
+            allow_oversized_live_wal=False,
+            max_snapshot_bytes=snapshot_cap,
+        )
+    ) as conn:
+        counts, digest_rows = _row_counts(conn)
+    return {**fs, "rows": counts, "digest_packets": digest_rows}
 
 
 def dry_run(rollout_path: Path, scratch: Path, *, now: datetime | None = None,
@@ -403,22 +474,38 @@ def dry_run(rollout_path: Path, scratch: Path, *, now: datetime | None = None,
     if production.resolve() != PRODUCTION_STORE.resolve():
         raise ValueError("EXACT_PRODUCTION_DIGEST_STORE_REQUIRED")
     copy = scratch / "contentops_daily_app_v1.sqlite3"
-    before = _fingerprint(production)
-    with contextlib.closing(_ro(production)) as source, contextlib.closing(sqlite3.connect(copy)) as target:
-        source.backup(target)
-    copied = _fingerprint(copy)
+    # Pure lstat() pre-fingerprint of production + all sidecars before any SQLite open.
+    before_fs = _fs_fingerprint(production)
+    snapshot_cap = _dry_run_snapshot_cap(before_fs)
     feed_stat = DEFAULT_FEED.stat()
-    result = {"item": "CC-143", "mode": "DRY_RUN_COPIED_STORE", "route": profile["route"],
-              "driver": profile["driver"], "surface": profile["surface"],
-              "clock_utc": now.isoformat(),
-              "clock_is_simulated": abs((datetime.now(timezone.utc) - now).total_seconds()) > 120,
-              "scratch": str(scratch), "copied_store": str(copy), "production_before": before,
-              "copy_at_start": copied, **due_state(now)}
     guard = _Guard(scratch, [production])
     from live_contentops.durable_operational_store_v1 import ContentOpsDurableStore
     from live_contentops.native_neo_executor_v1 import NativeNeoInputRequired
     from live_contentops.substack_daily_digest_v1 import continue_daily_digest, digest_status, prepare_daily_digest
     with guard.active():
+        # Open production ONCE through a source-preserving snapshot under scratch; never fall
+        # through to non-immutable ?mode=ro that can create a -shm sidecar beside production.
+        with (
+            contextlib.closing(
+                _ro(
+                    production,
+                    snapshot_dir=scratch,
+                    allow_oversized_live_wal=False,
+                    max_snapshot_bytes=snapshot_cap,
+                )
+            ) as source,
+            contextlib.closing(sqlite3.connect(copy)) as target,
+        ):
+            before_counts, before_digest_rows = _row_counts(source)
+            source.backup(target)
+        before = {**before_fs, "rows": before_counts, "digest_packets": before_digest_rows}
+        copied = _fingerprint(copy, snapshot_dir=scratch)
+        result = {"item": "CC-143", "mode": "DRY_RUN_COPIED_STORE", "route": profile["route"],
+                  "driver": profile["driver"], "surface": profile["surface"],
+                  "clock_utc": now.isoformat(),
+                  "clock_is_simulated": abs((datetime.now(timezone.utc) - now).total_seconds()) > 120,
+                  "scratch": str(scratch), "copied_store": str(copy), "production_before": before,
+                  "copy_at_start": copied, **due_state(now)}
         # Any active-WAL private snapshot of the copy stays inside the guarded scratch root.
         store = ContentOpsDurableStore(copy, auto_migrate=False, read_only_snapshot_dir=scratch)
         prepared = _call_prepare_daily_digest(prepare_daily_digest, store, DEFAULT_FEED, now=now)
@@ -474,8 +561,14 @@ def dry_run(rollout_path: Path, scratch: Path, *, now: datetime | None = None,
                         "request_path": nxt.get("request_path")} if nxt else None,
                     "next_request_begun": False}
             result["copy_status_after"] = digest_status(store, packet)
-    result["production_after"] = _fingerprint(production)
-    result["production_unchanged"] = result["production_after"] == before
+    # Pure lstat() post-fingerprint of production + all sidecars (zero live SQLite opens).
+    after_fs = _fs_fingerprint(production)
+    result["production_after"] = after_fs
+    result["copy_rows_match_before"] = (
+        copied["rows"] == before["rows"]
+        and copied["digest_packets"] == before["digest_packets"]
+    )
+    result["production_unchanged"] = after_fs == before_fs and result["copy_rows_match_before"]
     result["feed_unchanged"] = DEFAULT_FEED.stat().st_mtime_ns == feed_stat.st_mtime_ns
     result["refused_writes_outside_scratch"] = guard.refused_writes
     result["refused_network_connections"] = guard.refused_connections

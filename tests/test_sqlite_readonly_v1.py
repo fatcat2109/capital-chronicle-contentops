@@ -10,8 +10,12 @@ from contextlib import closing
 from datetime import datetime, timezone
 import gc
 from hashlib import sha256
+import json
+import os
 from pathlib import Path
+import shutil
 import sqlite3
+import subprocess
 import warnings
 
 import pytest
@@ -711,3 +715,343 @@ def test_b11c39_m1_every_operational_reader_opts_into_oversized_live_wal():
                 f"{rel_path}:{node.lineno}")
         total_calls += len(calls)
     assert total_calls == 17  # retained_news_read_v1 holds two readers
+
+
+def _setup_cc1075_dry_run_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    active_wal_no_shm: bool = True,
+) -> tuple[Path, Path, Path]:
+    """Build a hermetic production store, rollout, and sealed feed for dry_run() tests."""
+    from live_contentops import llm_operator_control_v1 as llm_control
+    from live_contentops import published_content_v1 as published
+    from live_contentops.event_article_guard_v1 import PUBLIC_NOTICE
+
+    prod_dir = tmp_path / "prod_store"
+    prod_dir.mkdir(parents=True, exist_ok=True)
+    prod_db = prod_dir / "contentops_daily_app_v1.sqlite3"
+
+    if active_wal_no_shm:
+        stage_dir = tmp_path / "wal_stage"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        stage_db = stage_dir / "contentops_daily_app_v1.sqlite3"
+        seeded = ContentOpsDurableStore(stage_db)
+        control = seeded.get_operating_control()
+        seeded.update_operating_control(
+            operating_mode="AUTONOMOUS_DEFAULT",
+            expected_state_version=control["state_version"],
+            control_source="TEST_CC1075",
+        )
+        del seeded
+        gc.collect()
+        with closing(sqlite3.connect(str(stage_db))) as w:
+            w.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+        writer = sqlite3.connect(str(stage_db))
+        try:
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute(
+                "INSERT INTO work_items "
+                "(work_item_id, story_id, title, current_state, state_version, target_surface, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "wi_cc1075_active_wal_row",
+                    "story_cc1075",
+                    "Committed uncheckpointed WAL row",
+                    "READY",
+                    1,
+                    "substack",
+                    "2026-12-05T09:00:00Z",
+                    "2026-12-05T09:00:00Z",
+                ),
+            )
+            writer.commit()
+            stage_wal = stage_db.with_name(stage_db.name + "-wal")
+            assert stage_wal.is_file() and stage_wal.stat().st_size > 0
+            # Copy ONLY db + -wal (explicitly omit -shm) to mirror an active WAL without -shm.
+            shutil.copyfile(stage_db, prod_db)
+            shutil.copyfile(stage_wal, prod_db.with_name(prod_db.name + "-wal"))
+        finally:
+            writer.close()
+        shutil.rmtree(stage_dir)
+    else:
+        seeded = ContentOpsDurableStore(prod_db)
+        control = seeded.get_operating_control()
+        seeded.update_operating_control(
+            operating_mode="AUTONOMOUS_DEFAULT",
+            expected_state_version=control["state_version"],
+            control_source="TEST_CC1075",
+        )
+        del seeded
+        gc.collect()
+        with closing(sqlite3.connect(str(prod_db))) as w:
+            w.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            w.execute("PRAGMA journal_mode=DELETE")
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = prod_db.with_name(prod_db.name + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+
+    control_root = tmp_path / "control"
+    control_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(llm_control, "RUNTIME_CONTROL_ROOT", control_root)
+
+    feed_path = tmp_path / "published_content_v1.jsonl"
+    feed_path.touch()
+    article = {
+        "schema_version": published.SCHEMA,
+        "type": "ARTICLE",
+        "event_id": None,
+        "conditional_calls": [],
+        "rights_class": "CC_OWN_ANALYSIS",
+        "visibility": "public",
+        "disclaimer": PUBLIC_NOTICE,
+        "conflicts_notice": None,
+        "content_id": "substack:226107501",
+        "title": "Gold holds steady ahead of CPI",
+        "standfirst": "Bullion traded in a tight range ahead of the US inflation release.",
+        "published_at_utc": "2026-12-05T09:30:00Z",
+        "recorded_at_utc": "2026-12-05T09:35:00Z",
+        "outlets": [
+            {"name": "substack", "url": "https://capitalchronicle.substack.com/p/gold-holds-steady-ahead-of-cpi"},
+        ],
+    }
+    article["content_sha256"] = sha256(published.canonical(article)).hexdigest()
+    published.append_record(feed_path, article)
+
+    output_root = tmp_path / "daily_app_outputs"
+    output_root.mkdir(parents=True, exist_ok=True)
+    rollout_path = tmp_path / "native_desktop_rollout_v1.json"
+    rollout_path.write_text(
+        json.dumps(
+            {
+                "schema_version": "contentops.native_desktop_rollout.v1",
+                "owner": "NATIVE_CODEX_DESKTOP",
+                "store_path": str(prod_db),
+                "editorial_output_root": str(output_root),
+                "published_output_root": str(output_root),
+                "public_write_authority": True,
+                "target_status": "AUTHORIZED_LIVE_TRANSITION",
+                "live_authority": {
+                    "scope": "V1_NATIVE_PUBLICATION",
+                    "thread_id": "test-cc1075-thread",
+                    "turn_id": "test-cc1075-turn",
+                    "message_id": "test-cc1075-msg",
+                    "not_before_utc": "2026-01-01T00:00:00Z",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(published, "PRODUCTION_STORE", prod_db)
+    monkeypatch.setattr(published, "DEFAULT_FEED", feed_path)
+    return prod_dir, prod_db, rollout_path
+
+
+@pytest.mark.parametrize("oversized_cap", [False, True])
+def test_cc1075_dry_run_active_wal_absent_shm_zero_sidecars_single_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    oversized_cap: bool,
+):
+    """CC-1075: normal & oversized active-WAL dry_run() with absent -shm creates 0 -shm via 1 scratch snapshot."""
+    import inspect as _inspect
+
+    # Operational non-dry_run default remains True (Rule A4 / B11C39-M1).
+    assert _inspect.signature(digest_1900._ro).parameters["allow_oversized_live_wal"].default is True
+
+    prod_dir, prod_db, rollout_path = _setup_cc1075_dry_run_env(
+        tmp_path, monkeypatch, active_wal_no_shm=True
+    )
+    info = sro.inspect_sqlite_storage(prod_db)
+    assert info.journal_mode == "WAL"
+    assert info.wal_bytes > 0
+    assert info.shm_exists is False
+    assert info.db_bytes > 1024
+
+    if oversized_cap:
+        # Prove the fixture genuinely trips the oversized branch at the scaled 1024 B default cap.
+        with pytest.raises(sro.SqliteReadOnlyError) as cap_exc:
+            sro.connect_readonly_sqlite(prod_db, max_snapshot_bytes=1024)
+        assert cap_exc.value.reason_code == sro.REASON_ACTIVE_WAL_SNAPSHOT_LIMIT_EXCEEDED
+        monkeypatch.setattr(sro, "DEFAULT_MAX_SNAPSHOT_BYTES", 1024)
+
+    real_connect = sro.connect_readonly_sqlite
+    prod_calls: list[dict] = []
+
+    def _spy_connect(path, **kwargs):
+        effective = dict(kwargs)
+        if oversized_cap and "max_snapshot_bytes" not in effective:
+            effective["max_snapshot_bytes"] = 1024
+        conn = real_connect(path, **effective)
+        if Path(path).resolve(strict=False) == prod_db.resolve(strict=False):
+            prod_calls.append(
+                {
+                    "snapshot_dir": effective.get("snapshot_dir"),
+                    "allow_oversized_live_wal": effective.get("allow_oversized_live_wal"),
+                    "max_snapshot_bytes": effective.get("max_snapshot_bytes"),
+                    "readonly_mode": conn.readonly_mode,
+                }
+            )
+        return conn
+
+    monkeypatch.setattr(sro, "connect_readonly_sqlite", _spy_connect)
+
+    prod_files_before = set(prod_dir.iterdir())
+    prod_snap_before = _dir_snapshot(prod_dir)
+    assert sorted(p.name for p in prod_files_before) == [
+        "contentops_daily_app_v1.sqlite3",
+        "contentops_daily_app_v1.sqlite3-wal",
+    ]
+
+    scratch = tmp_path / ("scratch_oversized" if oversized_cap else "scratch_normal")
+    result = digest_1900.dry_run(
+        rollout_path,
+        scratch,
+        now=datetime(2026, 12, 5, 12, 15, tzinfo=timezone.utc),
+    )
+
+    # Opened production ONCE via scratch-hosted private snapshot (never live ?mode=ro).
+    assert len(prod_calls) == 1
+    assert prod_calls[0]["allow_oversized_live_wal"] is False
+    assert Path(prod_calls[0]["snapshot_dir"]).resolve() == scratch.resolve()
+    assert int(prod_calls[0]["max_snapshot_bytes"]) >= info.db_bytes
+    assert prod_calls[0]["readonly_mode"] == sro.MODE_TEMP_SNAPSHOT_WAL
+
+    # Committed uncheckpointed WAL row is visible in both before counts and backed-up copy.
+    assert result["production_before"]["rows"]["work_items"] == 1
+    assert result["copy_at_start"]["rows"]["work_items"] == 1
+    assert result["copy_rows_match_before"] is True
+    with sro.open_readonly_sqlite(Path(result["copied_store"])) as copy_conn:
+        ids = [r["work_item_id"] for r in copy_conn.execute("SELECT work_item_id FROM work_items").fetchall()]
+        assert "wi_cc1075_active_wal_row" in ids
+
+    # Zero sidecars created, zero byte/mtime drift on production directory, zero guard refusals.
+    assert result["production_before"]["files"]["-shm"] == {"exists": False}
+    assert result["production_after"]["files"]["-shm"] == {"exists": False}
+    assert result["production_unchanged"] is True
+    assert result["refused_writes_outside_scratch"] == []
+    assert result["refused_network_connections"] == []
+    assert set(prod_dir.iterdir()) == prod_files_before
+    assert _dir_snapshot(prod_dir) == prod_snap_before
+    assert not any(p.name.startswith("cc_sqlite_ro_snap_") for p in scratch.iterdir())
+
+    # Direct _fingerprint() helper also preserves zero-sidecar behavior under oversized cap.
+    direct_fp = digest_1900._fingerprint(prod_db, snapshot_dir=scratch)
+    assert direct_fp["rows"]["work_items"] == 1
+    assert direct_fp["files"]["-shm"] == {"exists": False}
+    assert set(prod_dir.iterdir()) == prod_files_before
+    assert _dir_snapshot(prod_dir) == prod_snap_before
+
+
+def test_cc1075_dry_run_reports_false_when_shm_sidecar_injected_mid_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """CC-1075 negative test: a -shm sidecar appearing between pre & post lstat sets production_unchanged=False."""
+    prod_dir, prod_db, rollout_path = _setup_cc1075_dry_run_env(
+        tmp_path, monkeypatch, active_wal_no_shm=True
+    )
+    shm_path = prod_db.with_name(prod_db.name + "-shm")
+    assert not shm_path.exists()
+
+    real_call_prepare = digest_1900._call_prepare_daily_digest
+
+    def _inject_shm_then_prepare(prepare_fn, store, feed_path, *, now):
+        # Use raw os.open to simulate an out-of-band / C-level SQLite -shm sidecar creation.
+        fd = os.open(
+            str(shm_path),
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0),
+            0o666,
+        )
+        try:
+            os.write(fd, b"\x00" * 32768)
+        finally:
+            os.close(fd)
+        return real_call_prepare(prepare_fn, store, feed_path, now=now)
+
+    monkeypatch.setattr(digest_1900, "_call_prepare_daily_digest", _inject_shm_then_prepare)
+
+    result = digest_1900.dry_run(
+        rollout_path,
+        tmp_path / "scratch_injected_shm",
+        now=datetime(2026, 12, 5, 12, 15, tzinfo=timezone.utc),
+    )
+    assert result["production_before"]["files"]["-shm"] == {"exists": False}
+    assert result["production_after"]["files"]["-shm"]["exists"] is True
+    assert result["production_after"]["files"]["-shm"]["size"] == 32768
+    assert result["production_unchanged"] is False
+
+
+def test_cc1075_dry_run_refuses_hot_rollback_journal_and_sidecar_junctions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """CC-1075: dry_run() fails closed on hot rollback -journal and live/broken mklink /J sidecar junctions."""
+    prod_dir, prod_db, rollout_path = _setup_cc1075_dry_run_env(
+        tmp_path, monkeypatch, active_wal_no_shm=False
+    )
+    now = datetime(2026, 12, 5, 12, 15, tzinfo=timezone.utc)
+
+    # 1. Hot rollback -journal fails closed before creating copy.
+    journal = prod_db.with_name(prod_db.name + "-journal")
+    journal.write_bytes(b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7" + b"\x01" * 512)
+    scratch_hot = tmp_path / "scratch_hot_journal"
+    try:
+        with pytest.raises(sro.SqliteReadOnlyError) as hot_exc:
+            digest_1900.dry_run(rollout_path, scratch_hot, now=now)
+        assert hot_exc.value.reason_code == sro.REASON_HOT_JOURNAL_ACTIVE
+        assert not (scratch_hot / "contentops_daily_app_v1.sqlite3").exists()
+    finally:
+        journal.unlink(missing_ok=True)
+
+    # 2. Real Windows NTFS directory junctions (both live and broken targets) on -journal, -wal, -shm.
+    if os.name == "nt":
+        cases = (
+            ("-journal", sro.REASON_HOT_JOURNAL_ACTIVE),
+            ("-wal", sro.REASON_HEADER_INVALID),
+            ("-shm", sro.REASON_HEADER_INVALID),
+        )
+        for suffix, expected_reason in cases:
+            sidecar = prod_db.with_name(prod_db.name + suffix)
+            j_target = tmp_path / f"j_target_{suffix.lstrip('-')}"
+            j_target.mkdir()
+            subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(sidecar), str(j_target)],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            try:
+                # Live junction: lstat records non-regular reparse point, dry_run fails closed.
+                live_fs = digest_1900._fs_fingerprint(prod_db)["files"][suffix]
+                assert live_fs["exists"] is True
+                assert live_fs["is_regular"] is False
+                assert live_fs["is_reparse"] is True
+                scratch_live = tmp_path / f"scratch_j_live_{suffix.lstrip('-')}"
+                with pytest.raises(sro.SqliteReadOnlyError) as live_exc:
+                    digest_1900.dry_run(rollout_path, scratch_live, now=now)
+                assert live_exc.value.reason_code == expected_reason
+                assert not (scratch_live / "contentops_daily_app_v1.sqlite3").exists()
+
+                # Broken junction (target removed): lstat still records reparse point, dry_run fails closed.
+                j_target.rmdir()
+                broken_fs = digest_1900._fs_fingerprint(prod_db)["files"][suffix]
+                assert broken_fs["exists"] is True
+                assert broken_fs["is_regular"] is False
+                assert broken_fs["is_reparse"] is True
+                scratch_broken = tmp_path / f"scratch_j_broken_{suffix.lstrip('-')}"
+                with pytest.raises(sro.SqliteReadOnlyError) as broken_exc:
+                    digest_1900.dry_run(rollout_path, scratch_broken, now=now)
+                assert broken_exc.value.reason_code == expected_reason
+                assert not (scratch_broken / "contentops_daily_app_v1.sqlite3").exists()
+            finally:
+                try:
+                    os.rmdir(sidecar)
+                except OSError:
+                    pass
+                if j_target.exists():
+                    j_target.rmdir()
