@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, time, timedelta, timezone
 from hashlib import sha256
+import hmac
 import json
 import math
 import os
@@ -141,6 +142,10 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _NORMALIZED_CALENDAR_TOKEN = object()
+_CALENDAR_SEAL_KEY = os.urandom(32)
+_CALENDAR_SEAL_FIELD = "_calendar_provenance_seal"
+_CALENDAR_VALID_SOURCES = frozenset({"FILE", "INJECTED", "FALLBACK_NYSE_RULES"})
+_MAX_PROVENANCE_LEDGER_ENTRIES = 8192
 _MAX_CALENDAR_BYTES = 2 * 1024 * 1024
 _FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _WIN_RESERVED_DOS_STEMS = frozenset(
@@ -153,6 +158,9 @@ _WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 # Byte-keyed read-only cache so same-size edits invalidate immediately.
 _CALENDAR_FILE_CACHE: tuple[str, bytes, dict[str, Any]] | None = None
+# Per-process provenance ledgers binding each FILE sha256 to its normalized dates & classifications.
+_FILE_CALENDAR_DIGEST_LEDGER: dict[str, str] = {}
+_FILE_DAY_CLASSIFICATION_LEDGER: dict[tuple[str, str], tuple[str, bool, bool]] = {}
 
 
 class HolidayChartGuardError(ValueError):
@@ -579,7 +587,87 @@ def _loads_strict_calendar_json(raw: bytes) -> Any:
     return json.loads(text, object_pairs_hook=_reject_dup_keys, parse_constant=_reject_non_finite)
 
 
-def _clone_calendar_bundle(bundle: Mapping[str, Any], *, allow_fallback: bool) -> dict[str, Any]:
+def _canonical_calendar_years_digest(years: Mapping[int, Mapping[str, frozenset[str]]]) -> str:
+    canonical = {
+        str(yr): {
+            "closed": sorted(years[yr]["closed"]),
+            "early_close_13_et": sorted(years[yr]["early_close_13_et"]),
+        }
+        for yr in sorted(years)
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+    return sha256(encoded).hexdigest()
+
+
+def _calendar_bundle_seal(
+    *,
+    schema: Any,
+    source: Any,
+    path: Any,
+    digest: Any,
+    years_digest: str,
+) -> str:
+    payload = json.dumps(
+        [schema, source, path, digest, years_digest],
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hmac.new(_CALENDAR_SEAL_KEY, payload, "sha256").hexdigest()
+
+
+def _record_file_digest_years(digest: str, years_digest: str) -> None:
+    key = digest.lower()
+    existing = _FILE_CALENDAR_DIGEST_LEDGER.get(key)
+    if existing is not None and existing != years_digest:
+        raise HolidayChartGuardError(
+            "HOLIDAY_CALENDAR_PROVENANCE_MISMATCH",
+            reason="file_digest_years_conflict",
+            calendar_sha256=key,
+        )
+    if existing is None:
+        if len(_FILE_CALENDAR_DIGEST_LEDGER) >= _MAX_PROVENANCE_LEDGER_ENTRIES:
+            _FILE_CALENDAR_DIGEST_LEDGER.pop(next(iter(_FILE_CALENDAR_DIGEST_LEDGER)))
+        _FILE_CALENDAR_DIGEST_LEDGER[key] = years_digest
+
+
+def _assert_file_digest_day_consistency(day_info: Mapping[str, Any]) -> None:
+    """Consumer-level guard ensuring one FILE digest can never describe conflicting day classifications."""
+    source = day_info.get("calendar_source")
+    digest = day_info.get("calendar_sha256")
+    day_et = day_info.get("day_et")
+    if source != "FILE" or not isinstance(day_et, str):
+        return
+    if not isinstance(digest, str) or not _SHA256_HEX_RE.fullmatch(digest):
+        raise HolidayChartGuardError(
+            "HOLIDAY_CALENDAR_PROVENANCE_MISMATCH",
+            reason="invalid_file_digest",
+            day_et=day_et,
+            calendar_sha256=digest,
+        )
+    sig = (
+        str(day_info.get("session_state")),
+        bool(day_info.get("is_open_day")),
+        bool(day_info.get("is_early_close")),
+    )
+    key = (digest.lower(), day_et)
+    prior = _FILE_DAY_CLASSIFICATION_LEDGER.get(key)
+    if prior is not None and prior != sig:
+        raise HolidayChartGuardError(
+            "HOLIDAY_CALENDAR_PROVENANCE_MISMATCH",
+            reason="conflicting_file_digest_classification",
+            day_et=day_et,
+            calendar_sha256=key[0],
+            prior_session_state=prior[0],
+            observed_session_state=sig[0],
+        )
+    if prior is None:
+        if len(_FILE_DAY_CLASSIFICATION_LEDGER) >= _MAX_PROVENANCE_LEDGER_ENTRIES:
+            _FILE_DAY_CLASSIFICATION_LEDGER.pop(next(iter(_FILE_DAY_CLASSIFICATION_LEDGER)))
+        _FILE_DAY_CLASSIFICATION_LEDGER[key] = sig
+
+
+def _extract_normalized_years_copy(bundle: Mapping[str, Any]) -> dict[int, dict[str, frozenset[str]]]:
     for req_key in ("schema", "source", "path", "sha256", "years"):
         if req_key not in bundle:
             raise HolidayChartGuardError("HOLIDAY_CALENDAR_SCHEMA_INVALID", reason="normalized_bundle_missing_key", missing=req_key)
@@ -603,6 +691,94 @@ def _clone_calendar_bundle(bundle: Mapping[str, Any], *, allow_fallback: bool) -
             "closed": frozenset(closed),
             "early_close_13_et": frozenset(early),
         }
+    return years_copy
+
+
+def _verify_calendar_bundle_integrity(
+    bundle: Mapping[str, Any],
+    *,
+    years_copy: dict[int, dict[str, frozenset[str]]] | None = None,
+) -> tuple[dict[int, dict[str, frozenset[str]]], str]:
+    """Fail closed if a normalized calendar bundle's dates and provenance were tampered with."""
+    if not isinstance(bundle, Mapping) or bundle.get("_normalized_holiday_calendar") is not _NORMALIZED_CALENDAR_TOKEN:
+        raise HolidayChartGuardError("HOLIDAY_CALENDAR_SCHEMA_INVALID", reason="forged_normalized_marker")
+    parsed_years = _extract_normalized_years_copy(bundle) if years_copy is None else years_copy
+    schema = bundle["schema"]
+    source = bundle["source"]
+    path = bundle["path"]
+    digest = bundle["sha256"]
+    if schema != CALENDAR_SCHEMA:
+        raise HolidayChartGuardError(
+            "HOLIDAY_CALENDAR_PROVENANCE_MISMATCH",
+            reason="schema_tampered",
+            expected_schema=CALENDAR_SCHEMA,
+            actual_schema=schema,
+        )
+    if not isinstance(source, str) or source not in _CALENDAR_VALID_SOURCES:
+        raise HolidayChartGuardError("HOLIDAY_CALENDAR_PROVENANCE_MISMATCH", reason="invalid_source", source=source)
+    if source == "FILE":
+        if not isinstance(path, str) or not path.strip():
+            raise HolidayChartGuardError("HOLIDAY_CALENDAR_PROVENANCE_MISMATCH", reason="file_path_tampered", path=path)
+        if not isinstance(digest, str) or not _SHA256_HEX_RE.fullmatch(digest):
+            raise HolidayChartGuardError("HOLIDAY_CALENDAR_PROVENANCE_MISMATCH", reason="file_digest_tampered", calendar_sha256=digest)
+    elif source == "INJECTED":
+        if path is not None:
+            raise HolidayChartGuardError("HOLIDAY_CALENDAR_PROVENANCE_MISMATCH", reason="injected_path_tampered", path=path)
+        if not isinstance(digest, str) or not _SHA256_HEX_RE.fullmatch(digest):
+            raise HolidayChartGuardError("HOLIDAY_CALENDAR_PROVENANCE_MISMATCH", reason="injected_digest_tampered", calendar_sha256=digest)
+    else:
+        if path is not None and not isinstance(path, str):
+            raise HolidayChartGuardError("HOLIDAY_CALENDAR_PROVENANCE_MISMATCH", reason="fallback_path_tampered", path=path)
+        if digest is not None or parsed_years:
+            raise HolidayChartGuardError("HOLIDAY_CALENDAR_PROVENANCE_MISMATCH", reason="fallback_bundle_tampered", calendar_sha256=digest)
+
+    years_digest = _canonical_calendar_years_digest(parsed_years)
+    expected_seal = _calendar_bundle_seal(
+        schema=schema,
+        source=source,
+        path=path,
+        digest=digest,
+        years_digest=years_digest,
+    )
+    actual_seal = bundle.get(_CALENDAR_SEAL_FIELD)
+    if not isinstance(actual_seal, str) or not hmac.compare_digest(expected_seal, actual_seal):
+        raise HolidayChartGuardError(
+            "HOLIDAY_CALENDAR_PROVENANCE_MISMATCH",
+            reason="calendar_bundle_tampered",
+            source=source,
+            calendar_sha256=digest,
+        )
+    if source == "FILE" and isinstance(digest, str):
+        recorded = _FILE_CALENDAR_DIGEST_LEDGER.get(digest.lower())
+        if recorded is not None and recorded != years_digest:
+            raise HolidayChartGuardError(
+                "HOLIDAY_CALENDAR_PROVENANCE_MISMATCH",
+                reason="file_digest_dates_mismatch",
+                calendar_sha256=digest.lower(),
+            )
+    return parsed_years, expected_seal
+
+
+def _clone_calendar_bundle(
+    bundle: Mapping[str, Any],
+    *,
+    allow_fallback: bool,
+    verify_seal: bool = False,
+) -> dict[str, Any]:
+    years_copy = _extract_normalized_years_copy(bundle)
+    if verify_seal:
+        years_copy, seal = _verify_calendar_bundle_integrity(bundle, years_copy=years_copy)
+    else:
+        years_digest = _canonical_calendar_years_digest(years_copy)
+        seal = _calendar_bundle_seal(
+            schema=bundle["schema"],
+            source=bundle["source"],
+            path=bundle["path"],
+            digest=bundle["sha256"],
+            years_digest=years_digest,
+        )
+        if bundle["source"] == "FILE" and isinstance(bundle["sha256"], str):
+            _record_file_digest_years(bundle["sha256"], years_digest)
     return {
         "schema": bundle["schema"],
         "source": bundle["source"],
@@ -611,18 +787,28 @@ def _clone_calendar_bundle(bundle: Mapping[str, Any], *, allow_fallback: bool) -
         "years": years_copy,
         "allow_fallback": bool(allow_fallback),
         "_normalized_holiday_calendar": _NORMALIZED_CALENDAR_TOKEN,
+        _CALENDAR_SEAL_FIELD: seal,
     }
 
 
 def _fallback_calendar_bundle(*, path: str | None) -> dict[str, Any]:
+    years: dict[int, dict[str, frozenset[str]]] = {}
+    seal = _calendar_bundle_seal(
+        schema=CALENDAR_SCHEMA,
+        source="FALLBACK_NYSE_RULES",
+        path=path,
+        digest=None,
+        years_digest=_canonical_calendar_years_digest(years),
+    )
     return {
         "schema": CALENDAR_SCHEMA,
         "source": "FALLBACK_NYSE_RULES",
         "path": path,
         "sha256": None,
-        "years": {},
+        "years": years,
         "allow_fallback": True,
         "_normalized_holiday_calendar": _NORMALIZED_CALENDAR_TOKEN,
+        _CALENDAR_SEAL_FIELD: seal,
     }
 
 
@@ -635,9 +821,11 @@ def load_us_session_calendar(
     """Load and validate ``us_session_calendar_v1.json`` read-only; fail closed by default."""
     global _CALENDAR_FILE_CACHE
     if calendar is not None:
-        if isinstance(calendar, Mapping) and "_normalized_holiday_calendar" in calendar:
+        if isinstance(calendar, Mapping) and (
+            "_normalized_holiday_calendar" in calendar or _CALENDAR_SEAL_FIELD in calendar
+        ):
             if calendar.get("_normalized_holiday_calendar") is _NORMALIZED_CALENDAR_TOKEN:
-                return _clone_calendar_bundle(calendar, allow_fallback=bool(allow_fallback))
+                return _clone_calendar_bundle(calendar, allow_fallback=bool(allow_fallback), verify_seal=True)
             raise HolidayChartGuardError("HOLIDAY_CALENDAR_SCHEMA_INVALID", reason="forged_normalized_marker")
         try:
             raw = json.dumps(calendar, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -651,7 +839,7 @@ def load_us_session_calendar(
                 digest=sha256(raw).hexdigest(),
                 allow_fallback=allow_fallback,
             )
-            return _clone_calendar_bundle(normalized, allow_fallback=bool(allow_fallback))
+            return _clone_calendar_bundle(normalized, allow_fallback=bool(allow_fallback), verify_seal=False)
         except HolidayChartGuardError:
             if not allow_fallback:
                 raise
@@ -694,7 +882,7 @@ def load_us_session_calendar(
         )
 
     if _CALENDAR_FILE_CACHE is not None and _CALENDAR_FILE_CACHE[0] == key and _CALENDAR_FILE_CACHE[1] == raw:
-        return _clone_calendar_bundle(_CALENDAR_FILE_CACHE[2], allow_fallback=bool(allow_fallback))
+        return _clone_calendar_bundle(_CALENDAR_FILE_CACHE[2], allow_fallback=bool(allow_fallback), verify_seal=True)
 
     try:
         parsed = _loads_strict_calendar_json(raw)
@@ -716,8 +904,9 @@ def load_us_session_calendar(
             return _fallback_calendar_bundle(path=key)
         raise
 
-    _CALENDAR_FILE_CACHE = (key, raw, _clone_calendar_bundle(normalized, allow_fallback=False))
-    return _clone_calendar_bundle(normalized, allow_fallback=bool(allow_fallback))
+    cached_bundle = _clone_calendar_bundle(normalized, allow_fallback=False, verify_seal=False)
+    _CALENDAR_FILE_CACHE = (key, raw, cached_bundle)
+    return _clone_calendar_bundle(cached_bundle, allow_fallback=bool(allow_fallback), verify_seal=True)
 
 
 def _year_dates(year: int, bundle: Mapping[str, Any]) -> tuple[frozenset[str], frozenset[str], str]:
@@ -793,8 +982,9 @@ def classify_us_cash_day(
     """Classify one ET calendar date using the canonical NYSE session calendar."""
     day_obj = require_date(day, field_name="day_et")
     bundle = load_us_session_calendar(calendar_path=calendar_path, calendar=calendar, allow_fallback=allow_fallback)
+    _verify_calendar_bundle_integrity(bundle)
     if day_obj.weekday() >= 5:
-        return {
+        result = {
             "day_et": day_obj.isoformat(),
             "weekday": _WEEKDAY_NAMES[day_obj.weekday()],
             "session_state": "WEEKEND",
@@ -809,11 +999,13 @@ def classify_us_cash_day(
             "calendar_source": bundle["source"],
             "calendar_sha256": bundle["sha256"],
         }
+        _assert_file_digest_day_consistency(result)
+        return result
     closed, early, effective_source = _year_dates(day_obj.year, bundle)
     iso = day_obj.isoformat()
     if iso in closed:
         label = _named_us_holiday_label(day_obj, is_closed=True, is_early=False)
-        return {
+        result = {
             "day_et": iso,
             "weekday": _WEEKDAY_NAMES[day_obj.weekday()],
             "session_state": "CLOSED_HOLIDAY",
@@ -828,12 +1020,14 @@ def classify_us_cash_day(
             "calendar_source": effective_source,
             "calendar_sha256": bundle["sha256"],
         }
+        _assert_file_digest_day_consistency(result)
+        return result
     is_early = iso in early
     close_t = US_CASH_EARLY_CLOSE_ET if is_early else US_CASH_REGULAR_CLOSE_ET
     open_utc = _combine_et_to_utc(day_obj, US_CASH_OPEN_ET, field_name="day_et")
     close_utc = _combine_et_to_utc(day_obj, close_t, field_name="day_et")
     label = _named_us_holiday_label(day_obj, is_closed=False, is_early=is_early)
-    return {
+    result = {
         "day_et": iso,
         "weekday": _WEEKDAY_NAMES[day_obj.weekday()],
         "session_state": "EARLY_CLOSE_13_ET" if is_early else "REGULAR_SESSION",
@@ -848,6 +1042,8 @@ def classify_us_cash_day(
         "calendar_source": effective_source,
         "calendar_sha256": bundle["sha256"],
     }
+    _assert_file_digest_day_consistency(result)
+    return result
 
 
 def _prior_us_cash_session_info(start_day: date, bundle: Mapping[str, Any]) -> tuple[date, dict[str, Any]]:
@@ -1504,8 +1700,40 @@ def evaluate_wrap_cadence(
     """Resolve CC-689 daily / weekly wrap cadence and settlement windows across holidays & year rollovers."""
     now = require_aware_utc(at_utc, field_name="at_utc")
     bundle = load_us_session_calendar(calendar_path=calendar_path, calendar=calendar, allow_fallback=allow_fallback)
+    _verify_calendar_bundle_integrity(bundle)
     day_et = _to_et(now, field_name="at_utc").date()
     day_info = classify_us_cash_day(day_et, calendar=bundle, allow_fallback=bundle["allow_fallback"])
+    _assert_file_digest_day_consistency(day_info)
+    if day_info.get("calendar_sha256") != bundle["sha256"]:
+        raise HolidayChartGuardError(
+            "HOLIDAY_CALENDAR_PROVENANCE_MISMATCH",
+            reason="wrap_consumer_digest_mismatch",
+            day_et=day_et.isoformat(),
+            bundle_sha256=bundle["sha256"],
+            classified_sha256=day_info.get("calendar_sha256"),
+        )
+    if day_et.weekday() < 5 and day_et.year in bundle["years"]:
+        expected_closed, expected_early, expected_source = _year_dates(day_et.year, bundle)
+        day_iso = day_et.isoformat()
+        expected_state = (
+            "CLOSED_HOLIDAY"
+            if day_iso in expected_closed
+            else ("EARLY_CLOSE_13_ET" if day_iso in expected_early else "REGULAR_SESSION")
+        )
+        if (
+            day_info.get("calendar_source") != expected_source
+            or day_info.get("session_state") != expected_state
+            or bool(day_info.get("is_open_day")) != (expected_state != "CLOSED_HOLIDAY")
+            or bool(day_info.get("is_early_close")) != (expected_state == "EARLY_CLOSE_13_ET")
+        ):
+            raise HolidayChartGuardError(
+                "HOLIDAY_CALENDAR_PROVENANCE_MISMATCH",
+                reason="wrap_consumer_classification_mismatch",
+                day_et=day_iso,
+                calendar_sha256=bundle["sha256"],
+                expected_session_state=expected_state,
+                classified_session_state=day_info.get("session_state"),
+            )
     weekly = day_et.weekday() == 6
 
     try:

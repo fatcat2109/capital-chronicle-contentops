@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone, tzinfo
 from decimal import Decimal
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1210,3 +1211,209 @@ def test_da8_t2b_l2_l4_l5_clean_utf8_strict_sha256_source_kind_and_all_7_markets
         # Wrong instrument_type fails closed.
         with pytest.raises(guard.HolidayChartGuardError, match="SETTLEMENT_PROXY_INSTRUMENT_FORBIDDEN"):
             guard.evaluate_quote_for_session(mkt, price, live_ts, {**base_pub, "instrument_type": wrong_type}, calendar_path=cal_file)
+
+
+# ---------------------------------------------------------------------------
+# 7. B16 C20c CC-1057 Charter A5 M1 Calendar Provenance Integrity Regressions
+# ---------------------------------------------------------------------------
+
+def test_cc1057_m1_mutated_reused_bundle_cannot_carry_original_file_hash(cal_file, tmp_path):
+    """Exact CC-1057 M1 repro: clearing 25 Dec 2026 on a returned copy MUST fail closed, never emit REGULAR_SESSION with on-disk sha256."""
+    xmas_wrap_ts = _et(2026, 12, 25, 8, 15)
+    xmas_session_ts = _et(2026, 12, 25, 11, 0)
+    on_disk_sha = hashlib.sha256(cal_file.read_bytes()).hexdigest()
+
+    # 1. Baseline unmutated bundle & fresh read: 25 Dec 2026 is CLOSED_HOLIDAY / HOLIDAY_SUPPRESSED with exact on-disk FILE sha256.
+    bundle = guard.load_us_session_calendar(calendar_path=cal_file)
+    assert bundle["source"] == "FILE"
+    assert bundle["sha256"] == on_disk_sha
+
+    day_orig = guard.classify_us_cash_day("2026-12-25", calendar=bundle)
+    assert day_orig["session_state"] == "CLOSED_HOLIDAY"
+    assert day_orig["calendar_source"] == "FILE"
+    assert day_orig["calendar_sha256"] == on_disk_sha
+
+    wrap_orig = guard.evaluate_wrap_cadence(xmas_wrap_ts, calendar=bundle)
+    assert wrap_orig["cadence_status"] == "HOLIDAY_SUPPRESSED"
+    assert wrap_orig["edition"] is None
+    assert wrap_orig["calendar_source"] == "FILE"
+    assert wrap_orig["calendar_sha256"] == on_disk_sha
+
+    # 2. Mutate the caller's returned copy (clear 2026 closed holidays) and pass it back across ALL entrypoints.
+    mutated = guard.load_us_session_calendar(calendar_path=cal_file)
+    mutated["years"][2026]["closed"] = frozenset()
+
+    snap = _snap("US500", 7200.0, xmas_session_ts)
+    drifting_cfd = _cfd_quote("US500", 7260.0, xmas_session_ts - timedelta(seconds=10), known_at=xmas_session_ts)
+
+    for allow_fb in (False, True):
+        with pytest.raises(guard.HolidayChartGuardError, match="HOLIDAY_CALENDAR_PROVENANCE_MISMATCH"):
+            guard.load_us_session_calendar(calendar=mutated, allow_fallback=allow_fb)
+        with pytest.raises(guard.HolidayChartGuardError, match="HOLIDAY_CALENDAR_PROVENANCE_MISMATCH"):
+            guard.classify_us_cash_day("2026-12-25", calendar=mutated, allow_fallback=allow_fb)
+        with pytest.raises(guard.HolidayChartGuardError, match="HOLIDAY_CALENDAR_PROVENANCE_MISMATCH"):
+            guard.evaluate_wrap_cadence(xmas_wrap_ts, calendar=mutated, allow_fallback=allow_fb)
+        with pytest.raises(guard.HolidayChartGuardError, match="HOLIDAY_CALENDAR_PROVENANCE_MISMATCH"):
+            guard.resolve_market_session("US500", xmas_session_ts, calendar=mutated, allow_fallback=allow_fb)
+        with pytest.raises(guard.HolidayChartGuardError, match="HOLIDAY_CALENDAR_PROVENANCE_MISMATCH"):
+            guard.guard_chart_scale("US500", snap, [drifting_cfd], calendar=mutated, allow_fallback=allow_fb)
+        with pytest.raises(guard.HolidayChartGuardError, match="HOLIDAY_CALENDAR_PROVENANCE_MISMATCH"):
+            guard.evaluate_followup_chart_window(
+                "US500",
+                _et(2026, 12, 25, 10, 45),
+                _et(2026, 12, 25, 11, 0),
+                resolved_at_utc=xmas_session_ts,
+                calendar=mutated,
+                allow_fallback=allow_fb,
+            )
+        with pytest.raises(guard.HolidayChartGuardError, match="HOLIDAY_CALENDAR_PROVENANCE_MISMATCH"):
+            guard.dec_jan_holiday_audit_matrix(calendar=mutated, allow_fallback=allow_fb)
+
+    # 3. Other provenance tampering vectors (early_close, sha256, source, path, schema, seal removal/forgery, cross-bundle swap).
+    other_file = _write_cal(
+        tmp_path / "other_cal.json",
+        {
+            "schema": "IbkrUsSessionCalendarV1",
+            "years": {
+                "2026": {"closed": ["2026-01-01"], "early_close_13_et": ["2026-12-24"]},
+            },
+        },
+    )
+    other_bundle = guard.load_us_session_calendar(calendar_path=other_file)
+
+    tamper_cases = []
+    # (a) Clear early_close_13_et
+    c_early = guard.load_us_session_calendar(calendar_path=cal_file)
+    c_early["years"][2026]["early_close_13_et"] = frozenset()
+    tamper_cases.append(c_early)
+    # (b) Delete year
+    c_del_yr = guard.load_us_session_calendar(calendar_path=cal_file)
+    del c_del_yr["years"][2026]
+    tamper_cases.append(c_del_yr)
+    # (c) Tamper sha256
+    c_sha = guard.load_us_session_calendar(calendar_path=cal_file)
+    c_sha["sha256"] = "0" * 64
+    tamper_cases.append(c_sha)
+    # (d) Tamper source
+    c_src = guard.load_us_session_calendar(calendar_path=cal_file)
+    c_src["source"] = "INJECTED"
+    tamper_cases.append(c_src)
+    # (e) Tamper path
+    c_path = guard.load_us_session_calendar(calendar_path=cal_file)
+    c_path["path"] = str(other_file)
+    tamper_cases.append(c_path)
+    # (f) Tamper schema
+    c_schema = guard.load_us_session_calendar(calendar_path=cal_file)
+    c_schema["schema"] = "TamperedSchemaV9"
+    tamper_cases.append(c_schema)
+    # (g) Strip or forge seal
+    c_no_seal = guard.load_us_session_calendar(calendar_path=cal_file)
+    c_no_seal.pop(guard._CALENDAR_SEAL_FIELD)
+    tamper_cases.append(c_no_seal)
+    c_bad_seal = guard.load_us_session_calendar(calendar_path=cal_file)
+    c_bad_seal[guard._CALENDAR_SEAL_FIELD] = "f" * 64
+    tamper_cases.append(c_bad_seal)
+    # (h) Swap years from another genuinely sealed bundle onto original bundle's hash
+    c_swap = guard.load_us_session_calendar(calendar_path=cal_file)
+    c_swap["years"] = other_bundle["years"]
+    tamper_cases.append(c_swap)
+    # (i) Mutate fallback bundle to attach fake years / hash
+    c_fb = guard.load_us_session_calendar(calendar_path=tmp_path / "missing_cal.json", allow_fallback=True)
+    c_fb["years"][2026] = {"closed": frozenset(), "early_close_13_et": frozenset()}
+    tamper_cases.append(c_fb)
+
+    for tampered in tamper_cases:
+        with pytest.raises(guard.HolidayChartGuardError, match="HOLIDAY_CALENDAR_PROVENANCE_MISMATCH"):
+            guard.load_us_session_calendar(calendar=tampered, allow_fallback=False)
+        with pytest.raises(guard.HolidayChartGuardError, match="HOLIDAY_CALENDAR_PROVENANCE_MISMATCH"):
+            guard.load_us_session_calendar(calendar=tampered, allow_fallback=True)
+
+    # Forged internal seal key without valid _NORMALIZED_CALENDAR_TOKEN is rejected unconditionally.
+    forged_seal_only = {
+        guard._CALENDAR_SEAL_FIELD: "a" * 64,
+        "schema": "IbkrUsSessionCalendarV1",
+        "years": {"2026": {"closed": [], "early_close_13_et": []}},
+    }
+    with pytest.raises(guard.HolidayChartGuardError, match="HOLIDAY_CALENDAR_SCHEMA_INVALID"):
+        guard.load_us_session_calendar(calendar=forged_seal_only, allow_fallback=True)
+
+    # 4. Fresh-read control: disk read remains completely unaffected and still classifies 25 Dec 2026 as CLOSED_HOLIDAY / HOLIDAY_SUPPRESSED.
+    fresh_day = guard.classify_us_cash_day("2026-12-25", calendar_path=cal_file)
+    assert fresh_day["session_state"] == "CLOSED_HOLIDAY"
+    assert fresh_day["calendar_source"] == "FILE"
+    assert fresh_day["calendar_sha256"] == on_disk_sha
+
+    fresh_wrap = guard.evaluate_wrap_cadence(xmas_wrap_ts, calendar_path=cal_file)
+    assert fresh_wrap["cadence_status"] == "HOLIDAY_SUPPRESSED"
+    assert fresh_wrap["edition"] is None
+    assert fresh_wrap["calendar_source"] == "FILE"
+    assert fresh_wrap["calendar_sha256"] == on_disk_sha
+
+
+def test_cc1057_m1_explicit_caller_override_and_consumer_file_digest_guard(cal_file, monkeypatch):
+    """Explicit raw-dict caller overrides retain INJECTED provenance with a distinct hash; consumer guard rejects one FILE digest describing conflicting classifications."""
+    xmas_wrap_ts = _et(2026, 12, 25, 8, 15)
+    on_disk_sha = hashlib.sha256(cal_file.read_bytes()).hexdigest()
+
+    # 1. Baseline fresh FILE read records (on_disk_sha, 2026-12-25) -> CLOSED_HOLIDAY.
+    baseline_wrap = guard.evaluate_wrap_cadence(xmas_wrap_ts, calendar_path=cal_file)
+    assert baseline_wrap["cadence_status"] == "HOLIDAY_SUPPRESSED"
+    assert baseline_wrap["calendar_source"] == "FILE"
+    assert baseline_wrap["calendar_sha256"] == on_disk_sha
+
+    # 2. Explicit caller override via fresh raw dict (25 Dec 2026 removed from closed):
+    #    allowed, explicitly tagged INJECTED, and carries a distinct sha256 (NEVER the on-disk FILE sha256).
+    raw_override = {
+        "schema": "IbkrUsSessionCalendarV1",
+        "source": "FILE",       # Must be ignored by raw-dict ingestion (never impersonates FILE)
+        "sha256": on_disk_sha,  # Must be ignored by raw-dict ingestion (digest recomputed over override payload)
+        "years": {
+            "2026": {
+                "closed": [d for d in CANONICAL_CALENDAR_2026_2028["years"]["2026"]["closed"] if d != "2026-12-25"],
+                "early_close_13_et": list(CANONICAL_CALENDAR_2026_2028["years"]["2026"]["early_close_13_et"]),
+            },
+            "2027": CANONICAL_CALENDAR_2026_2028["years"]["2027"],
+        },
+    }
+    override_day = guard.classify_us_cash_day("2026-12-25", calendar=raw_override)
+    assert override_day["session_state"] == "REGULAR_SESSION"
+    assert override_day["calendar_source"] == "INJECTED"
+    assert override_day["calendar_sha256"] != on_disk_sha
+
+    override_wrap = guard.evaluate_wrap_cadence(xmas_wrap_ts, calendar=raw_override)
+    assert override_wrap["cadence_status"] == "DUE"
+    assert override_wrap["edition"] == "daily"
+    assert override_wrap["calendar_source"] == "INJECTED"
+    assert override_wrap["calendar_sha256"] == override_day["calendar_sha256"]
+    assert override_wrap["calendar_sha256"] != on_disk_sha
+
+    # Reusing the unmutated normalized INJECTED bundle works; mutating it fails closed.
+    inj_bundle = guard.load_us_session_calendar(calendar=raw_override)
+    assert inj_bundle["source"] == "INJECTED"
+    assert inj_bundle["path"] is None
+    assert guard.classify_us_cash_day("2026-12-25", calendar=inj_bundle)["session_state"] == "REGULAR_SESSION"
+    inj_bundle["years"][2026]["closed"] = frozenset({"2026-12-25"})
+    with pytest.raises(guard.HolidayChartGuardError, match="HOLIDAY_CALENDAR_PROVENANCE_MISMATCH"):
+        guard.evaluate_wrap_cadence(xmas_wrap_ts, calendar=inj_bundle)
+
+    # 3. Direct consumer-level check in evaluate_wrap_cadence (:1508): even if classify_us_cash_day were
+    #    compromised to emit REGULAR_SESSION under the same on-disk FILE sha256, evaluate_wrap_cadence
+    #    MUST refuse with HOLIDAY_CALENDAR_PROVENANCE_MISMATCH instead of selecting a daily wrap.
+    real_classify = guard.classify_us_cash_day
+
+    def _conflicting_classify(day, **kwargs):
+        res = real_classify(day, **kwargs)
+        if res["day_et"] == "2026-12-25":
+            return {
+                **res,
+                "session_state": "REGULAR_SESSION",
+                "is_open_day": True,
+                "is_early_close": False,
+                "calendar_source": "FILE",
+                "calendar_sha256": on_disk_sha,
+            }
+        return res
+
+    monkeypatch.setattr(guard, "classify_us_cash_day", _conflicting_classify)
+    with pytest.raises(guard.HolidayChartGuardError, match="HOLIDAY_CALENDAR_PROVENANCE_MISMATCH"):
+        guard.evaluate_wrap_cadence(xmas_wrap_ts, calendar_path=cal_file)
