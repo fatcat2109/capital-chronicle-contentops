@@ -29,8 +29,11 @@ from datetime import date, datetime, timedelta, timezone
 from hashlib import sha256
 import json
 from pathlib import Path
+import os
 import re
+import shutil
 import sqlite3
+import subprocess
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -712,3 +715,652 @@ def test_wrap_chart_uses_clean_attribution_without_yahoo(tmp_path):
     asset = wrap_editorial.chart_for(pack, {}, tmp_path)
     assert Path(asset["path"]).is_file()
     assert "yahoo" not in json.dumps(asset).casefold()
+
+
+# ---------------------------------------------------------------------------
+# 9. B1 C47 Regression Suite — Full 5M + 5L Closure (OP-C38-M1..M5 & L1..L5)
+# ---------------------------------------------------------------------------
+
+def _mklink_junction(link: Path, target: Path) -> None:
+    res = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        capture_output=True, text=True, check=False,
+    )
+    assert res.returncode == 0, f"mklink /J failed: {res.stdout} {res.stderr}"
+
+
+def test_op_c38_m1_hot_rollback_journal_refused_and_0101_truncate_and_sidecar_junctions(tmp_path, monkeypatch):
+    """OP-C38-M1: Spilled hot -journal refused on BOTH zero_write modes; 0-byte TRUNCATE & 0101
+    never pass immutable=1; live/broken mklink /J sidecar junctions & plain dirs refused;
+    zero_write=True omits -shm copy, caps snapshot size, and detects concurrent -wal mutation."""
+    now = _et(2026, 11, 27, 12, 0)
+    bar_open = int((now - timedelta(minutes=15)).timestamp())
+
+    # (a) Real spilled uncommitted transaction on a 0101 DELETE-mode DB -> hot -journal > 0 B.
+    hot_db = tmp_path / "hot_bars.sqlite3"
+    _create_full_bars_db(hot_db, wal=False)
+    with closing(sqlite3.connect(hot_db)) as con, con:
+        for i in range(60):
+            con.execute(
+                "INSERT INTO bars VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                ("US500", bar_open - i * 900, 5000.0, 5005.0, 4995.0, 5000.0,
+                 now.timestamp(), f"{i:064x}",
+                 "NATIVE_BROKER_OHLC_UNADJUSTED_BASIS_NOT_EXCHANGE_LAST_OR_MID",
+                 "EXNESS_DEMO:US500", "NATIVE_BROKER"),
+            )
+
+    writer = sqlite3.connect(hot_db, isolation_level=None)
+    crashed_dir = tmp_path / "crashed"
+    crashed_dir.mkdir()
+    crashed_db = crashed_dir / "bars.sqlite3"
+    try:
+        writer.execute("PRAGMA journal_mode=DELETE")
+        writer.execute("PRAGMA cache_size=2")
+        writer.execute("BEGIN IMMEDIATE")
+        # Spill dirty uncommitted pages (bogus price 9999.99) into main DB + hot -journal.
+        writer.execute(
+            "UPDATE bars SET close=9999.99, high=10000.0, low=9999.0, open=9999.99, "
+            "price_basis=price_basis || printf('%0400d', open_epoch)"
+        )
+        journal = hot_db.with_name(hot_db.name + "-journal")
+        assert journal.is_file() and journal.stat().st_size > 0
+
+        # Snapshot crashed DB + hot -journal before rollback.
+        shutil.copy2(hot_db, crashed_db)
+        shutil.copy2(journal, crashed_db.with_name(crashed_db.name + "-journal"))
+
+        # Active spilled hot -journal MUST fail closed on BOTH zero_write=False and zero_write=True!
+        for zw in (False, True):
+            with pytest.raises(sqlite3.OperationalError, match="SQLITE_HOT_ROLLBACK_JOURNAL_REFUSED"):
+                with quotes._open_readonly_sqlite(hot_db, timeout=0.1, zero_write=zw):
+                    pass
+        writer.execute("ROLLBACK")
+    finally:
+        writer.close()
+
+    # Crashed hot -journal MUST also refuse both direct open and E2E quotes.get("US500") (never serves 9999.99!).
+    for zw in (False, True):
+        with pytest.raises(sqlite3.OperationalError, match="SQLITE_HOT_ROLLBACK_JOURNAL_REFUSED"):
+            with quotes._open_readonly_sqlite(crashed_db, timeout=0.1, zero_write=zw):
+                pass
+        with pytest.raises(quotes.QuoteError, match="PUBLIC_QUOTE_LOCAL_BAR_UNREADABLE:OperationalError"):
+            quotes.get("US500", now=now, clock=lambda: now, bars_db=crashed_db,
+                       root=tmp_path / f"pq-crash-{zw}", zero_write=zw)
+
+    # (b) 0-byte TRUNCATE-mode -journal & 0101 rollback under zero_write=False: NEVER uses immutable=1!
+    trunc_db = tmp_path / "trunc.sqlite3"
+    _create_full_bars_db(trunc_db, wal=False)
+    with closing(sqlite3.connect(trunc_db)) as con:
+        con.execute("PRAGMA journal_mode=TRUNCATE")
+        con.execute(
+            "INSERT INTO bars VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            ("US500", bar_open, 5000.0, 5005.0, 4995.0, 5000.0, now.timestamp(), "a" * 64,
+             "NATIVE_BROKER_OHLC_UNADJUSTED_BASIS_NOT_EXCHANGE_LAST_OR_MID",
+             "EXNESS_DEMO:US500", "NATIVE_BROKER"),
+        )
+        con.commit()
+    trunc_j = trunc_db.with_name(trunc_db.name + "-journal")
+    assert trunc_j.is_file() and trunc_j.stat().st_size == 0
+
+    before_trunc = (trunc_db.stat().st_size, trunc_db.stat().st_mtime_ns,
+                    trunc_j.stat().st_size, trunc_j.stat().st_mtime_ns)
+    for zw in (False, True):
+        with quotes._open_readonly_sqlite(trunc_db, timeout=0.5, zero_write=zw) as con:
+            assert con.execute("SELECT close FROM bars").fetchone()[0] == 5000.0
+    after_trunc = (trunc_db.stat().st_size, trunc_db.stat().st_mtime_ns,
+                   trunc_j.stat().st_size, trunc_j.stat().st_mtime_ns)
+    assert after_trunc == before_trunc
+
+    # Prove 0101 rollback DB under zero_write=False honors SQLite EXCLUSIVE locks (not immutable=1!).
+    locker = sqlite3.connect(trunc_db, isolation_level=None)
+    try:
+        locker.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            with quotes._open_readonly_sqlite(trunc_db, timeout=0.05, zero_write=False) as con:
+                con.execute("SELECT close FROM bars").fetchall()
+        locker.execute("ROLLBACK")
+    finally:
+        locker.close()
+
+    # (c) Plain directory & Windows live/broken mklink /J sidecar junctions MUST fail closed via lstat()!
+    dir_db = tmp_path / "dir_sidecar.sqlite3"
+    _create_full_bars_db(dir_db, wal=False)
+    dir_db.with_name(dir_db.name + "-journal").mkdir()
+    with pytest.raises(sqlite3.OperationalError, match="SQLITE_HOT_ROLLBACK_JOURNAL_REFUSED"):
+        with quotes._open_readonly_sqlite(dir_db, zero_write=False):
+            pass
+
+    if os.name == "nt":
+        junc_db = tmp_path / "junc_sidecar.sqlite3"
+        _create_full_bars_db(junc_db, wal=False)
+        junc_target = tmp_path / "junc_target_dir"
+        junc_target.mkdir()
+        junc_journal = junc_db.with_name(junc_db.name + "-journal")
+        _mklink_junction(junc_journal, junc_target)
+        # Live junction sidecar -> refused!
+        with pytest.raises(sqlite3.OperationalError, match="SQLITE_HOT_ROLLBACK_JOURNAL_REFUSED"):
+            with quotes._open_readonly_sqlite(junc_db, zero_write=False):
+                pass
+        # Delete junction target -> broken junction (exists() is False, lstat() catches reparse point!) -> refused!
+        junc_target.rmdir()
+        assert not junc_journal.exists()
+        with pytest.raises(sqlite3.OperationalError, match="SQLITE_HOT_ROLLBACK_JOURNAL_REFUSED"):
+            with quotes._open_readonly_sqlite(junc_db, zero_write=True):
+                pass
+        os.rmdir(junc_journal)
+
+        # Broken junction on -wal sidecar -> refused!
+        wal_target = tmp_path / "wal_junc_target"
+        wal_target.mkdir()
+        wal_junc = junc_db.with_name(junc_db.name + "-wal")
+        _mklink_junction(wal_junc, wal_target)
+        wal_target.rmdir()
+        with pytest.raises(sqlite3.OperationalError, match="SQLITE_UNSAFE_SIDECAR_REFUSED"):
+            with quotes._open_readonly_sqlite(junc_db, zero_write=False):
+                pass
+        os.rmdir(wal_junc)
+
+    # (d) zero_write=True active WAL: omits -shm copy, enforces max_snapshot_bytes, detects concurrent race!
+    wal_db = tmp_path / "active_wal.sqlite3"
+    _create_full_bars_db(wal_db, wal=True)
+    w_con = sqlite3.connect(wal_db)
+    try:
+        w_con.execute("PRAGMA wal_autocheckpoint=0")
+        w_con.execute(
+            "INSERT INTO bars VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            ("US500", bar_open, 5100.0, 5110.0, 5090.0, 5105.0, now.timestamp(), "b" * 64,
+             "NATIVE_BROKER_OHLC_UNADJUSTED_BASIS_NOT_EXCHANGE_LAST_OR_MID",
+             "EXNESS_DEMO:US500", "NATIVE_BROKER"),
+        )
+        w_con.commit()
+        assert wal_db.with_name(wal_db.name + "-wal").stat().st_size > 0
+
+        # Snapshot size cap exceeded -> fail closed!
+        with pytest.raises(sqlite3.OperationalError, match="SQLITE_WAL_SNAPSHOT_TOO_LARGE"):
+            with quotes._open_readonly_sqlite(wal_db, zero_write=True, max_snapshot_bytes=1024):
+                pass
+
+        # Verify -shm is NEVER copied during zero_write=True snapshot!
+        copied_names: list[str] = []
+        orig_copy2 = shutil.copy2
+
+        def spy_copy2(src, dst, *args, **kwargs):
+            copied_names.append(Path(src).name)
+            return orig_copy2(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(quotes.shutil, "copy2", spy_copy2)
+        with quotes._open_readonly_sqlite(wal_db, zero_write=True) as con:
+            assert con.execute("SELECT close FROM bars").fetchone()[0] == 5105.0
+        assert not any(n.endswith("-shm") for n in copied_names), copied_names
+        assert any(n.endswith("-wal") for n in copied_names)
+
+        # Simulate concurrent -wal mutation across both retry attempts -> fail closed!
+        sha_calls = {"n": 0}
+
+        def unstable_sha(_p):
+            sha_calls["n"] += 1
+            return f"hash-{sha_calls['n']}"
+
+        monkeypatch.setattr(quotes.shutil, "copy2", orig_copy2)
+        monkeypatch.setattr(quotes, "_sha256_file", unstable_sha)
+        with pytest.raises(sqlite3.OperationalError, match="SQLITE_WAL_SNAPSHOT_CONCURRENT_MUTATION"):
+            with quotes._open_readonly_sqlite(wal_db, zero_write=True):
+                pass
+        assert sha_calls["n"] == 4  # 2 attempts x (pre + post)
+    finally:
+        w_con.close()
+
+
+def test_op_c38_l5_windows_path_nt_prefix_unc_driveless_ads_and_junction_guard(tmp_path):
+    """OP-C38-L5 + DA13-T1-M1: Pre-resolve firewall rejects NT/device/UNC/driveless/ADS/trailing-dot/
+    DOS-reserved/junction paths while permitting normal spaces and #% filenames."""
+    normal_db = tmp_path / "bars #% test.sqlite3"
+    _create_full_bars_db(normal_db, wal=True)
+    with quotes._open_readonly_sqlite(normal_db, zero_write=False) as con:
+        assert "bars" in quotes._sqlite_tables(con)
+
+    hostile_paths = [
+        "",
+        "   ",
+        f" {normal_db}",
+        f"{normal_db} ",
+        f"{normal_db}.",
+        f"{normal_db}:evil",
+        f"{normal_db}::$DATA",
+        r"\\?\C:\CapitalChronicleScratch\bars.sqlite3",
+        "//?/C:/CapitalChronicleScratch/bars.sqlite3",
+        r"\\.\NUL",
+        "//./NUL",
+        r"\??\C:\CapitalChronicleScratch\bars.sqlite3",
+        "/??/C:/CapitalChronicleScratch/bars.sqlite3",
+        r"\global??\C:\bars.sqlite3",
+        r"\\localhost\c$\bars.sqlite3",
+        "//localhost/c$/bars.sqlite3",
+        str(tmp_path / "CON.sqlite3"),
+        str(tmp_path / "COM\u00b9.sqlite3"),
+        str(tmp_path / "NUL .sqlite3"),
+        f"{normal_db}\x00",
+    ]
+    if os.name == "nt":
+        hostile_paths.extend([
+            r"\CapitalChronicleScratch\bars.sqlite3",
+            "/CapitalChronicleScratch/bars.sqlite3",
+            "C:bars.sqlite3",
+        ])
+
+    for bad in hostile_paths:
+        with pytest.raises(sqlite3.OperationalError, match="SQLITE_UNSAFE_PATH_REFUSED"):
+            with quotes._open_readonly_sqlite(bad):
+                pass
+
+    # Parent directory junction pointing to real dir containing DB -> refused pre-resolve!
+    if os.name == "nt":
+        real_dir = tmp_path / "real_dir"
+        real_dir.mkdir()
+        real_db = real_dir / "bars.sqlite3"
+        _create_full_bars_db(real_db, wal=False)
+        junc_dir = tmp_path / "junc_dir"
+        _mklink_junction(junc_dir, real_dir)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="SQLITE_UNSAFE_PATH_REFUSED:reparse_point"):
+                with quotes._open_readonly_sqlite(junc_dir / "bars.sqlite3"):
+                    pass
+        finally:
+            os.rmdir(junc_dir)
+
+
+def test_op_c38_m2_noncash_fx_1700_et_rollover_no_asia_lookahead_and_sunday_open(tmp_path):
+    """OP-C38-M2: Non-cash FX/metals M15->D1 rollup uses 17:00 ET NY rollover, includes Sunday
+    18:00 ET open into Monday, skips weekend dead window, and prevents Asia look-ahead mutation."""
+    db_path = tmp_path / "bars.sqlite3"
+    _create_full_bars_db(db_path)
+
+    with closing(sqlite3.connect(db_path)) as con, con:
+        def add_bar(sym: str, dt_et: datetime, high: float, low: float, close: float):
+            op = int(dt_et.timestamp())
+            con.execute(
+                "INSERT INTO bars VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (sym, op, close, high, low, close, (dt_et + timedelta(minutes=15)).timestamp(),
+                 f"{sym}-{op:x}", "NATIVE_BROKER_OHLC_UNADJUSTED_BASIS_NOT_EXCHANGE_LAST_OR_MID",
+                 f"EXNESS_DEMO:{sym}", "NATIVE_BROKER"),
+            )
+
+        for sym in ("XAUUSD", "EURUSD", "USDJPY", "USOIL"):
+            # Fri 2026-11-20 16:45 ET (valid Fri NY close) + Fri 17:15 ET (dead window — MUST skip!)
+            add_bar(sym, _et(2026, 11, 20, 16, 45), 2605.0, 2600.0, 2602.0)
+            add_bar(sym, _et(2026, 11, 20, 17, 15), 2999.0, 2900.0, 2950.0)
+            # Sat 2026-11-21 & Sun 2026-11-22 16:45 ET (weekend dead window — MUST skip!)
+            add_bar(sym, _et(2026, 11, 21, 12, 0), 2999.0, 2900.0, 2950.0)
+            add_bar(sym, _et(2026, 11, 22, 16, 45), 2999.0, 2900.0, 2950.0)
+            # Sun 2026-11-22 18:00 ET open -> MUST roll into Mon 2026-11-23 (captures low 2595.0!)
+            add_bar(sym, _et(2026, 11, 22, 18, 0), 2610.0, 2595.0, 2604.0)
+            # Mon 2026-11-23 16:45 ET NY close (2612.0)
+            add_bar(sym, _et(2026, 11, 23, 16, 45), 2615.0, 2608.0, 2612.0)
+            # Mon 2026-11-23 18:15 ET Tuesday Asia spike (2690.0 / 2688.0) -> MUST map to Tue 2026-11-24!
+            add_bar(sym, _et(2026, 11, 23, 18, 15), 2690.0, 2680.0, 2688.0)
+            # Tue 2026-11-24 16:45 ET NY close (2675.0)
+            add_bar(sym, _et(2026, 11, 24, 16, 45), 2682.0, 2670.0, 2675.0)
+
+    for sym in ("XAUUSD", "EURUSD", "USDJPY", "USOIL"):
+        # At Mon 17:10 ET: Mon 2026-11-23 is complete with Sun 18:00 ET low 2595.0; Fri ignores dead window.
+        bars_1710, _ = wrap_sources.history_bars_from_sqlite(
+            sym, as_of=_et(2026, 11, 23, 17, 10), db_path=db_path, cash_calendar=US_CAL_2026,
+        )
+        assert bars_1710[date(2026, 11, 20)] == (2605.0, 2600.0, 2602.0)
+        assert bars_1710[date(2026, 11, 23)] == (2615.0, 2595.0, 2612.0)
+        assert date(2026, 11, 21) not in bars_1710 and date(2026, 11, 22) not in bars_1710
+        assert date(2026, 11, 24) not in bars_1710
+
+        # At Mon 20:30 ET: Mon 2026-11-23 MUST stay bit-identical (zero Asia look-ahead mutation!),
+        # and Tue 2026-11-24 is NOT done yet (closes Tue 17:00 ET).
+        bars_2030, _ = wrap_sources.history_bars_from_sqlite(
+            sym, as_of=_et(2026, 11, 23, 20, 30), db_path=db_path, cash_calendar=US_CAL_2026,
+        )
+        assert bars_2030[date(2026, 11, 23)] == bars_1710[date(2026, 11, 23)]
+        assert date(2026, 11, 24) not in bars_2030
+
+        # At Tue 17:05 ET: Tue 2026-11-24 is now complete and includes Mon 18:15 ET high 2690.0.
+        bars_tue, _ = wrap_sources.history_bars_from_sqlite(
+            sym, as_of=_et(2026, 11, 24, 17, 5), db_path=db_path, cash_calendar=US_CAL_2026,
+        )
+        assert bars_tue[date(2026, 11, 23)] == (2615.0, 2595.0, 2612.0)
+        assert bars_tue[date(2026, 11, 24)] == (2690.0, 2670.0, 2675.0)
+
+
+def test_op_c38_m3_allowlists_held_prefixes_yfinance_and_zero_leak_across_3_modules(tmp_path):
+    """OP-C38-M3: Explicit external allowlists, held-prefix sanitization, yfinance ban, and
+    residual exness|mt5|cfd|broker|yahoo|yfinance refusal across all 3 public copy modules."""
+    forbidden_re = re.compile(r"exness|mt5|yahoo|yfinance|(?<![a-z])cfd(?![a-z])|(?<![a-z])broker(?![a-z])", re.I)
+
+    # (a) x_reply_fact_sources_v1._reaction_sources() & _bar_source()
+    pub_json = tmp_path / "publisher_m3.json"
+    summary_rows = [
+        {"symbol": "USOIL", "series_id": "mt5_demo_capture:USOIL", "price_basis": "BID",
+         "window": "30m", "positive_n": 1, "n": 1, "release_dates": ["2026-11-10"],
+         "measure": "CPI_CORE_MOM", "bucket": "HOT", "consensus_source": "held"},
+        {"symbol": "XAUUSD", "series_id": "EXNESS:XAUUSD", "price_basis": "BID",
+         "window": "30m", "positive_n": 2, "n": 2, "release_dates": ["2026-10-10", "2026-11-10"],
+         "measure": "CPI_CORE_MOM", "bucket": "HOT", "consensus_source": "held"},
+        {"symbol": "US500", "series_id": "EXNESS_DEMO:US500", "price_basis": "BID",
+         "window": "30m", "positive_n": 1, "n": 1, "release_dates": ["2026-11-10"],
+         "measure": "CPI_CORE_MOM", "bucket": "HOT", "consensus_source": "held"},
+        {"symbol": "EURUSD", "series_id": "DESK_ODDS:EXNESS_BROKER_D1", "price_basis": "BID",
+         "window": "30m", "positive_n": 1, "n": 1, "release_dates": ["2026-11-10"],
+         "measure": "CPI_CORE_MOM", "bucket": "HOT", "consensus_source": "held"},
+        {"symbol": "USDJPY", "series_id": "HISTDATA:USDJPY", "price_basis": "BID",
+         "window": "30m", "positive_n": 1, "n": 1, "release_dates": ["2026-11-10"],
+         "measure": "CPI_CORE_MOM", "bucket": "HOT", "consensus_source": "held"},
+        {"symbol": "BTCUSD", "series_id": "yfinance:BTC-USD", "price_basis": "SPOT_TRADE",
+         "window": "30m", "positive_n": 1, "n": 1, "release_dates": ["2026-11-10"],
+         "measure": "CPI_CORE_MOM", "bucket": "HOT", "consensus_source": "held"},
+        {"symbol": "USTEC", "series_id": "UNLISTED_VENDOR:USTEC", "price_basis": "BID",
+         "window": "30m", "positive_n": 1, "n": 1, "release_dates": ["2026-11-10"],
+         "measure": "CPI_CORE_MOM", "bucket": "HOT", "consensus_source": "held"},
+    ]
+    pub_json.write_text(json.dumps({"as_of_utc": "2026-11-27T12:00:00Z", "summary": summary_rows}), encoding="utf-8")
+    r_sources = reply_facts._reaction_sources(pub_json, through_date="2026-11-26")
+    emitted_markets = {s["fact_binding"]["markets"][0] for s in r_sources}
+    assert emitted_markets == {"WTI", "XAUUSD", "SPX", "EURUSD", "USDJPY"}  # yfinance & UNLISTED skipped!
+    for s in r_sources:
+        assert not forbidden_re.search(s["excerpt"]), s["excerpt"]
+        for att in s["source_attribution"]:
+            assert not forbidden_re.search(str(att["attribution"])), att
+
+    # _bar_source refuses yfinance:* and unallowlisted prefixes
+    bars_db = tmp_path / "bars_m3.sqlite3"
+    _create_full_bars_db(bars_db)
+    with closing(sqlite3.connect(bars_db)) as con, con:
+        for sid, series in (("yf2", "yfinance:ES=F"), ("unk", "ACME_VENDOR:US500")):
+            con.execute("INSERT INTO history_sources VALUES(?,?,?,?,?,?,?,?)",
+                        (sid, sid.ljust(64, "0"), f"{sid}.json", "US500", "M1", series,
+                         _et(2026, 11, 27, 10, 0).timestamp(), "{}"))
+            con.execute("INSERT INTO history_bars VALUES(?,?,?,?,?,?,?,?)",
+                        (sid, 1700000000, 1700000060, "2026-11-27", 7000, 7001, 6999, 7000))
+    with reply_facts._connect(bars_db) as con:
+        with pytest.raises(ValueError, match="CC024_YAHOO_PUBLIC_SERIES_PROHIBITED"):
+            reply_facts._bar_source(con, {"kind": "history_bar", "path": str(bars_db),
+                                          "source_id": "yf2", "open_epoch": 1700000000})
+        with pytest.raises(ValueError, match="REPLY_HELD_SOURCE_ATTRIBUTION_UNRESOLVED"):
+            reply_facts._bar_source(con, {"kind": "history_bar", "path": str(bars_db),
+                                          "source_id": "unk", "open_epoch": 1700000000})
+
+    # (b) event_reaction_source_v1.project()
+    windows = {h: {"move_bps": 12.5, "missing_reason": None} for h in event_reactions.HORIZONS}
+    ev_table = {
+        "schema": "EventWeightDecayTableV1",
+        "as_of_utc": "2026-11-27T12:00:00Z",
+        "events": [{"event_id": "nfp-1", "family": "NFP", "event_date": "2026-11-06"}],
+        "rows": [
+            {"event_id": "nfp-1", "family": "NFP", "symbol": "XAUUSD", "series_id": "EXNESS:XAUUSD",
+             "released_at_utc": "2026-11-06T13:30:00Z", "price_basis": "BID", "windows": windows},
+            {"event_id": "nfp-1", "family": "NFP", "symbol": "US500", "series_id": "EXNESS_DEMO:US500",
+             "released_at_utc": "2026-11-06T13:30:00Z", "price_basis": "BID", "windows": windows},
+            {"event_id": "nfp-1", "family": "NFP", "symbol": "USOIL", "series_id": "mt5_demo_capture:USOIL",
+             "released_at_utc": "2026-11-06T13:30:00Z",
+             "price_basis": "NATIVE_BROKER_OHLC_UNADJUSTED_BASIS_NOT_EXCHANGE_LAST_OR_MID", "windows": windows},
+            {"event_id": "nfp-1", "family": "NFP", "symbol": "EURUSD", "series_id": "yfinance:EURUSD=X",
+             "released_at_utc": "2026-11-06T13:30:00Z", "price_basis": "BID", "windows": windows},
+        ],
+    }
+    ev_proj = event_reactions.project(ev_table, "NFP")
+    assert ev_proj["cc024_yahoo_rows_excluded"] == 1
+    assert ev_proj["market_rows"] == 3
+    assert not forbidden_re.search(ev_proj["body_markdown"]), ev_proj["body_markdown"]
+    assert "Capital Chronicle held gold price proxy" in ev_proj["body_markdown"]
+    assert "Capital Chronicle held S&P 500 price proxy" in ev_proj["body_markdown"]
+    assert "held chart close" in ev_proj["body_markdown"]
+
+    bad_ev_table = {**ev_table, "rows": [
+        {"event_id": "nfp-1", "family": "NFP", "symbol": "XAUUSD", "series_id": "ACME_VENDOR:XAUUSD",
+         "released_at_utc": "2026-11-06T13:30:00Z", "price_basis": "BID", "windows": windows},
+    ]}
+    with pytest.raises(ValueError, match="EVENT_REACTION_UNALLOWED_SERIES_PROVIDER"):
+        event_reactions.project(bad_ev_table, "NFP")
+
+    # (c) cpi_reaction_page_v1.record_projection() & reader_names()
+    body = (
+        "## Gold\n\n"
+        "| Release | Market | Series | +5m |\n|---|---|---|---:|\n"
+        "| 2024-01-11 | XAUUSD | EXNESS:XAUUSD | -0.25% |\n"
+        "| 2024-01-12 | US500 | EXNESS_DEMO:US500 | +0.15% |\n"
+        "| 2024-01-13 | USOIL | MT5_DEMO_CAPTURE:USOIL | +0.20% |\n"
+        "| 2024-01-14 | EURUSD | DESK_ODDS:EXNESS_BROKER_D1 | +0.05% |\n"
+        "| 2024-02-13 | US500 | yfinance:ES=F | +0.10% |\n"
+    )
+    rec = {"binding": {
+        "record_id": cpi.RECORD_ID, "export_bytes_sha256": "c" * 64,
+        "fields": [{"field_path": "/sections/reaction-tables/body_markdown", "citation": "c#m3", "value": body}],
+    }}
+    cpi_proj = cpi.record_projection(rec)
+    assert cpi_proj["cc024_yahoo_rows_excluded"] == 1
+    md = cpi_proj["tables"][0]["markdown"]
+    assert not forbidden_re.search(md), md
+    assert "Capital Chronicle held gold price proxy" in md
+    assert "Capital Chronicle held S&P 500 price proxy" in md
+    assert "Capital Chronicle held WTI oil price proxy" in md
+    assert "Held market data" in md
+
+    with pytest.raises(ValueError, match="CC024_YAHOO_PUBLIC_COPY_FORBIDDEN"):
+        cpi.reader_names("| 2024-02-13 | S&P 500 | yfinance:ES=F | +0.10% |")
+    with pytest.raises(ValueError, match="CPI_REACTION_UNALLOWED_SERIES_PROVIDER"):
+        cpi.reader_names("| 2024-02-13 | S&P 500 | ACME_FEED:US500 | +0.10% |")
+    with pytest.raises(ValueError, match="RES4_FORBIDDEN_PUBLIC_TOKEN"):
+        cpi.reader_names("| 2024-02-13 | Gold | Exness live feed | +0.10% |")
+
+
+def test_op_c38_m4_and_l2_2345_bar_prior_close_fx_1700_et_rollover_and_custom_cash_calendar(tmp_path):
+    """OP-C38-M4 & OP-C38-L2: Derive m15_day from open_epoch (not open_epoch + 900); anchor FX/metals
+    prior_close to 17:00 ET NY rollover; honor caller cash_calendar in _prior_close_from_db()."""
+    db_path = tmp_path / "bars_m4.sqlite3"
+    _create_full_bars_db(db_path)
+
+    with closing(sqlite3.connect(db_path)) as con, con:
+        def insert_m15(sym: str, dt_utc: datetime, close: float):
+            op = int(dt_utc.timestamp())
+            con.execute(
+                "INSERT INTO bars VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                (sym, op, close, close + 2.0, close - 2.0, close, (dt_utc + timedelta(minutes=15)).timestamp(),
+                 f"{sym}-{op:x}", "NATIVE_BROKER_OHLC_UNADJUSTED_BASIS_NOT_EXCHANGE_LAST_OR_MID",
+                 f"EXNESS_DEMO:{sym}", "NATIVE_BROKER"),
+            )
+
+        # (a) BTCUSD 23:45 UTC bar MUST NOT null prior_close!
+        insert_m15("BTCUSD", datetime(2026, 11, 24, 23, 45, tzinfo=timezone.utc), 91000.0)
+        insert_m15("BTCUSD", datetime(2026, 11, 25, 0, 0, tzinfo=timezone.utc), 91500.0)
+
+        # (b) XAUUSD Mon 16:45 ET NY close (2612.0), plus Mon 23:30 ET (2640.0) & Mon 23:45 ET (2645.0)
+        # Tuesday Asia bars, plus Tue 10:05 ET bar (2660.0).
+        insert_m15("XAUUSD", _et(2026, 11, 20, 16, 45), 2580.0)  # Fri NY close
+        insert_m15("XAUUSD", _et(2026, 11, 22, 18, 0), 2600.0)   # Sun 18:00 ET -> Mon session
+        insert_m15("XAUUSD", _et(2026, 11, 23, 16, 45), 2612.0)  # Mon NY close
+        insert_m15("XAUUSD", _et(2026, 11, 23, 23, 30), 2640.0)  # Tue Asia
+        insert_m15("XAUUSD", _et(2026, 11, 23, 23, 45), 2645.0)  # Tue Asia 23:45 ET
+        insert_m15("XAUUSD", _et(2026, 11, 24, 10, 5), 2660.0)   # Tue intraday
+
+        # (c) US500 custom cash_calendar marking 2026-11-25 closed (PROBE_B11_F10)
+        insert_m15("US500", _et(2026, 11, 24, 15, 45), 7100.0)
+        insert_m15("US500", _et(2026, 11, 25, 15, 45), 7200.0)
+        insert_m15("US500", _et(2026, 11, 27, 10, 0), 7250.0)
+
+    btc_now = datetime(2026, 11, 25, 0, 20, tzinfo=timezone.utc)
+    btc_q = quotes.get("BTCUSD", now=btc_now, clock=lambda: btc_now, bars_db=db_path, root=tmp_path / "pq-btc")
+    assert btc_q["value"] == 91500.0
+    assert btc_q["prior_close"] == 91000.0
+    assert btc_q["day_change"] == pytest.approx(500.0)
+
+    xau_tue = _et(2026, 11, 24, 10, 25)
+    xau_q = quotes.get("XAUUSD", now=xau_tue, clock=lambda: xau_tue, bars_db=db_path, root=tmp_path / "pq-xau-tue")
+    assert xau_q["value"] == 2660.0
+    assert xau_q["prior_close"] == 2612.0  # Mon 16:45 ET NY close, NOT None and NOT Tue Asia 2640/2645!
+    assert xau_q["day_change"] == pytest.approx(48.0)
+
+    # Sunday 18:00 ET open anchors to Monday's session -> prior close is Fri 16:45 ET (2580.0)!
+    xau_sun = _et(2026, 11, 22, 18, 20)
+    xau_sun_q = quotes.get("XAUUSD", now=xau_sun, clock=lambda: xau_sun, bars_db=db_path, root=tmp_path / "pq-xau-sun")
+    assert xau_sun_q["value"] == 2600.0
+    assert xau_sun_q["prior_close"] == 2580.0
+
+    # Custom cash_calendar marking 2026-11-25 closed -> US500 prior_close skips Nov 25 (7200.0) to Nov 24 (7100.0)!
+    custom_cal = {
+        "schema": "IbkrUsSessionCalendarV1",
+        "years": {"2026": {"closed": ["2026-11-25", "2026-11-26"], "early_close_13_et": ["2026-11-27"]}},
+    }
+    us_now = _et(2026, 11, 27, 10, 20)
+    us_q = quotes.get("US500", now=us_now, clock=lambda: us_now, bars_db=db_path,
+                      cash_calendar=custom_cal, root=tmp_path / "pq-us-cal")
+    assert us_q["value"] == 7250.0
+    assert us_q["prior_close"] == 7100.0
+
+
+def test_op_c38_m5_assert_url_allowed_blocks_trailing_dot_and_non_http_schemes():
+    """OP-C38-M5: Trailing DNS root dots and non-HTTP(S) schemes fail closed."""
+    for yahoo_bypass in (
+        "https://query1.finance.yahoo.com./v8/finance/chart/ES=F",
+        "https://yahoo.com./quote/ES=F",
+        "https://yahoo.com.../quote/ES=F",
+        "http://finance.yahoo.com.:443/v8/finance/chart/ES=F",
+    ):
+        with pytest.raises(quotes.QuoteError, match="CC024_YAHOO_HTTP_FORBIDDEN"):
+            quotes._assert_url_allowed(yahoo_bypass)
+
+    for bad_scheme in (
+        "file:///C:/Windows/win.ini",
+        "ftp://quote.cnbc.com/quote.htm",
+        "javascript:alert(1)",
+        "data:text/plain,hello",
+    ):
+        with pytest.raises(quotes.QuoteError, match="CC024_URL_SCHEME_FORBIDDEN"):
+            quotes._assert_url_allowed(bad_scheme)
+
+    quotes._assert_url_allowed("https://quote.cnbc.com/quote-html-webservice/quote.htm")
+
+
+def test_op_c38_l1_l3_l4_dict_calendar_ref_at_zero_write_overflow_yahoo_sql_and_sameday_d1(tmp_path):
+    """OP-C38-L1/L3/L4: dict cash_calendar in validate(), historical reference_at for US10Y/US2Y,
+    zero_write plumbing in reply_facts & chart_prices, OverflowError -> QuoteError in _number(),
+    UPPER(series_id) NOT LIKE '%YAHOO%' SQL exclusion, and same-day post-close D1 bar acceptance."""
+    # L4(a): OverflowError in _number() -> QuoteError("PUBLIC_QUOTE_VALUE_INVALID")
+    for bad_val in (10**400, -10**400, True, False, None, "not-a-number", float("nan"), float("inf")):
+        with pytest.raises(quotes.QuoteError, match="PUBLIC_QUOTE_VALUE_INVALID"):
+            quotes._number(bad_val)
+
+    # L1 + L3: dict cash_calendar in validate() + historical reference_at in _fetch_local_official_rate()
+    rates_db = tmp_path / "rates_l13.sqlite3"
+    bars_db = tmp_path / "bars_l13.sqlite3"
+    _create_rates_db(rates_db, wal=True)
+    _create_full_bars_db(bars_db, wal=True)
+    known = _et(2026, 11, 26, 3, 13)
+    with closing(sqlite3.connect(rates_db)) as con, con:
+        for day, val, url in (
+            ("2026-11-24", 4.91, "https://home.treasury.gov./data"),
+            ("2026-11-25", 4.85, "https://home.treasury.gov/data"),
+            ("2026-11-26", 9.99, "file:///home.treasury.gov/data"),  # non-HTTP scheme ignored!
+        ):
+            payload = {"store_available_at_utc": known.isoformat(), "record": {
+                "alias": "US10Y", "value": val, "unit": "percent", "reference_period": day,
+                "official_url": url, "rights": {"attribution": "U.S. Department of the Treasury"},
+            }}
+            con.execute("INSERT INTO observations VALUES(?,?,?,?,?,?)",
+                        ("direct_rates", "US10Y", day, known.isoformat(), f"v-{day}", json.dumps(payload)))
+
+    sat = _et(2026, 11, 28, 9, 0)
+    # L1: in-memory dict cash_calendar works directly in get() & validate()!
+    obs_sat = quotes.get("US10Y", now=sat, clock=lambda: sat, rates_db=rates_db, bars_db=bars_db,
+                         cash_calendar=US_CAL_2026, root=tmp_path / "pq-l1")
+    assert obs_sat["value"] == 4.85 and obs_sat["observation_date"] == "2026-11-25"
+    quotes.validate(obs_sat, "US10Y", now=sat, cash_calendar=US_CAL_2026)
+
+    # L3: historical reference_at=Tue 2026-11-24 17:00 ET returns Nov 24 (4.91) without FUTURE_CLOCK!
+    ref_tue = _et(2026, 11, 24, 17, 0)
+    obs_hist = quotes.get("US10Y", now=sat, reference_at=ref_tue, clock=lambda: sat,
+                          rates_db=rates_db, bars_db=bars_db, cash_calendar=US_CAL_2026, root=tmp_path / "pq-l3-hist")
+    assert obs_hist["value"] == 4.91 and obs_hist["observation_date"] == "2026-11-24"
+
+    # L4(b) + L4(c): YAHOO_CHART:* & yfinance:* excluded in D1 SQL; same-day post-close D1 accepted!
+    with closing(sqlite3.connect(bars_db)) as con, con:
+        con.execute("INSERT INTO history_sources VALUES(?,?,?,?,?,?,?,?)",
+                    ("yc-1", "1" * 64, "yc.json", "US500", "D1", "YAHOO_CHART:ES=F",
+                     _et(2026, 11, 27, 13, 5).timestamp(), "{}"))
+        con.execute("INSERT INTO history_bars VALUES(?,?,?,?,?,?,?,?)",
+                    ("yc-1", int(_et(2026, 11, 27, 9, 30).timestamp()), int(_et(2026, 11, 27, 13, 0).timestamp()),
+                     "2026-11-27", 9999.0, 9999.0, 9999.0, 9999.0))
+        con.execute("INSERT INTO history_sources VALUES(?,?,?,?,?,?,?,?)",
+                    ("ndr-1", "2" * 64, "ndr.json", "US500", "D1", "NATIVE_DAILY_ROUTE",
+                     _et(2026, 11, 27, 13, 5).timestamp(), "{}"))
+        con.execute("INSERT INTO history_bars VALUES(?,?,?,?,?,?,?,?)",
+                    ("ndr-1", int(_et(2026, 11, 27, 9, 30).timestamp()), int(_et(2026, 11, 27, 13, 0).timestamp()),
+                     "2026-11-27", 7200.0, 7230.0, 7190.0, 7220.0))
+
+    # Post-close Black Friday (14:00 ET >= 13:00 ET early close): same-day completed D1 bar accepted, Yahoo excluded!
+    d1_post, _ = wrap_sources.history_bars_from_sqlite(
+        "US500", as_of=_et(2026, 11, 27, 14, 0), db_path=bars_db, cash_calendar=US_CAL_2026,
+    )
+    assert d1_post[date(2026, 11, 27)] == (7230.0, 7190.0, 7220.0)
+    # Pre-close Black Friday (12:00 ET < 13:00 ET): same-day bar NOT accepted!
+    d1_pre, _ = wrap_sources.history_bars_from_sqlite(
+        "US500", as_of=_et(2026, 11, 27, 12, 0), db_path=bars_db, cash_calendar=US_CAL_2026,
+    )
+    assert date(2026, 11, 27) not in d1_pre
+
+    # L3 zero_write plumbing on reply_facts.resolve() and chart_prices.{public,prepare,saved}_chart_quote()
+    t_now = _et(2026, 11, 27, 12, 0)
+    w_wal = sqlite3.connect(bars_db)
+    try:
+        w_wal.execute("PRAGMA wal_autocheckpoint=0")
+        w_wal.execute("INSERT INTO bars VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                      ("US500", int(t_now.timestamp()) - 900, 7210.0, 7215.0, 7205.0, 7212.5,
+                       t_now.timestamp(), "9" * 64, "NATIVE_BROKER_OHLC_UNADJUSTED_BASIS_NOT_EXCHANGE_LAST_OR_MID",
+                       "EXNESS_DEMO:US500", "NATIVE_BROKER"))
+        w_wal.execute("INSERT INTO history_sources VALUES(?,?,?,?,?,?,?,?)",
+                      ("m1-zw", "8" * 64, "m1.json", "US500", "M1", "NATIVE_BROKER",
+                       t_now.timestamp(), json.dumps({"source_instrument": "US500", "contract_id": "EXNESS_DEMO:US500"})))
+        w_wal.execute("INSERT INTO history_bars VALUES(?,?,?,?,?,?,?,?)",
+                      ("m1-zw", int(t_now.timestamp()) - 60, int(t_now.timestamp()), "2026-11-27",
+                       7210.0, 7215.0, 7205.0, 7212.5))
+        w_wal.commit()
+        wal_file = bars_db.with_name(bars_db.name + "-wal")
+        shm_file = bars_db.with_name(bars_db.name + "-shm")
+        tracked = [p for p in (bars_db, wal_file, shm_file) if p.is_file()]
+        snap_before = {p: (p.stat().st_size, p.stat().st_mtime_ns, sha256(p.read_bytes()).hexdigest()) for p in tracked}
+
+        # reply_facts.resolve(..., zero_write=True)
+        intake_dir = tmp_path / "zw-intake"
+        (intake_dir / "completed-bars").mkdir(parents=True)
+        # Build bound artifact directly pointing at bars_db
+        with reply_facts._connect(bars_db, zero_write=True) as con:
+            bound = reply_facts._bar_source(
+                con, {"kind": "native_bar", "path": str(bars_db), "market": "US500",
+                      "open_epoch": int(t_now.timestamp()) - 900, "source_sha256": "9" * 64,
+                      "display": reply_facts.DISPLAY}, native=True,
+            )
+        re_bound = reply_facts.resolve(bound, zero_write=True)
+        assert re_bound["source_id"] == bound["source_id"]
+
+        # chart_prices.{prepare,public,saved}_chart_quote(..., zero_write=True)
+        # & reply_facts.supplement(..., zero_write=True)
+        old_bs, old_ps = chart_prices.BAR_STORE, chart_prices.PLAN_STATUS_PATH
+        old_bars_db = quotes.BARS_DB
+        try:
+            chart_prices.BAR_STORE = bars_db
+            chart_prices.PLAN_STATUS_PATH = tmp_path / "missing-plan.json"
+            quotes.BARS_DB = bars_db
+            chart_prices.prepare_chart_quote("US500", now=t_now, zero_write=True)
+            saved_q = chart_prices.saved_chart_quote("US500", t_now, bar_store=bars_db, zero_write=True)
+            assert saved_q["price"] == 7212.5
+            # Warm public quote cache with zero_write=True, then verify public_chart_quote(..., zero_write=True)
+            quotes.get("US500", now=t_now, clock=lambda: t_now, bars_db=bars_db, zero_write=True)
+            pub_q = chart_prices.public_chart_quote("US500", t_now, zero_write=True)
+            assert pub_q["price"] == 7212.5
+            # Verify reply_facts.supplement(..., zero_write=True) also reads cleanly with 0-byte mutation
+            post = {"post_id": "zw-1", "post_text": "S&P 500 rallies today",
+                    "post_time_utc": (t_now - timedelta(minutes=2)).isoformat()}
+            added, _, _ = reply_facts.supplement([post], [], now=t_now, zero_write=True)
+            assert added and any("7212.50" in s["excerpt"] for s in added)
+        finally:
+            chart_prices.BAR_STORE, chart_prices.PLAN_STATUS_PATH, quotes.BARS_DB = old_bs, old_ps, old_bars_db
+
+        for p in tracked:
+            snap_after = (p.stat().st_size, p.stat().st_mtime_ns, sha256(p.read_bytes()).hexdigest())
+            assert snap_after == snap_before[p], f"zero_write=True mutated {p.name}"
+    finally:
+        w_wal.close()

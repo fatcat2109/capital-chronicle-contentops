@@ -7,6 +7,7 @@ import gzip
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 from zoneinfo import ZoneInfo
 
 from .capital_chronicle_latest_report_consumer_v1 import canonical_bytes, sha256_of
@@ -17,20 +18,61 @@ FAMILIES = {"NFP": ("NFP",), "FOMC": ("FOMC_DECISION", "FOMC_PRESS_CONFERENCE"),
 HORIZONS = ("1m", "15m", "60m", "session_close", "+1_session", "+3_sessions")
 NAMES = {"FOMC_DECISION": "Fed statement", "FOMC_PRESS_CONFERENCE": "Fed press conference",
          "NFP": "Payrolls", "PPI": "Producer prices"}
+_PUBLIC_EXTERNAL_PROVIDERS = {
+    "HISTDATA": "HistData",
+    "DUKASCOPY": "Dukascopy",
+    "BINANCE": "Binance",
+    "US_TREASURY": "US Treasury",
+}
+_HELD_DATA_PREFIXES = frozenset({
+    "CC_HELD_CFD",
+    "NATIVE_BROKER",
+    "NATIVE_DAILY_ROUTE",
+    "EXNESS",
+    "EXNESS_DEMO",
+    "DESK_ODDS",
+    "MT5_DEMO_CAPTURE",
+})
+_FORBIDDEN_PUBLIC_COPY_RE = re.compile(
+    r"(?:exness|mt5|yahoo|yfinance|(?<![a-z])cfd(?![a-z])|(?<![a-z])broker(?![a-z]))",
+    re.I,
+)
 SERIES = {**LABELS,
-          "DUKASCOPY:LIGHT.CMD/USD": "Dukascopy WTI oil", "IBKR:MCL": "WTI micro futures",
-          **{"mt5_demo_capture:" + key: "Capital Chronicle broker-price proxy for " + LABELS[key] for key in MARKETS}}
+          "DUKASCOPY:LIGHT.CMD/USD": "Dukascopy WTI oil",
+          **{"mt5_demo_capture:" + key: LABELS.get("CC_HELD_CFD:" + key,
+             "Capital Chronicle held " + LABELS[key] + " price proxy") for key in MARKETS}}
 
 
 def _is_yahoo_row(row):
     series = str(row.get("series_id") or "")
     basis = str(row.get("price_basis") or "")
+    s_cf, b_cf = series.casefold(), basis.casefold()
     return (
-        series.upper().startswith("YAHOO_FINANCE:")
+        series.upper().startswith(("YAHOO_FINANCE:", "YFINANCE:"))
         or basis.upper().startswith("YAHOO_UNADJUSTED_CHART_OHLC:")
-        or "yahoo" in series.casefold()
-        or "yahoo" in basis.casefold()
+        or "yahoo" in s_cf
+        or "yfinance" in s_cf
+        or "yahoo" in b_cf
+        or "yfinance" in b_cf
     )
+
+
+def _public_series_label(series, market):
+    if not series:
+        return "No price series"
+    series_s = str(series).strip()
+    if "yahoo" in series_s.casefold() or "yfinance" in series_s.casefold():
+        raise ValueError("CC024_YAHOO_PUBLIC_SERIES_PROHIBITED")
+    prefix = series_s.split(":", 1)[0].strip().upper()
+    if prefix in _HELD_DATA_PREFIXES:
+        label = SERIES.get(f"CC_HELD_CFD:{market}", "Capital Chronicle held " + LABELS.get(market, market) + " price proxy")
+    elif prefix in _PUBLIC_EXTERNAL_PROVIDERS:
+        label = SERIES.get(series_s) or (_PUBLIC_EXTERNAL_PROVIDERS[prefix] + " " + LABELS.get(market, market))
+    else:
+        raise ValueError(f"EVENT_REACTION_UNALLOWED_SERIES_PROVIDER:{prefix}")
+    if _FORBIDDEN_PUBLIC_COPY_RE.search(label):
+        raise ValueError("RES4_FORBIDDEN_PUBLIC_TOKEN")
+    return label
 
 
 def display(value):
@@ -65,24 +107,17 @@ def project(table, family):
                     stamp = event["event_date"]
                 series = row.get("series_id")
                 basis = row.get("price_basis") or ""
-                if (series and "yahoo" in str(series).casefold()) or "yahoo" in basis.casefold():
+                if _is_yahoo_row(row):
                     raise ValueError("CC024_YAHOO_PUBLIC_SERIES_PROHIBITED")
-                if series and series in SERIES:
-                    label = SERIES[series]
-                elif series and str(series).startswith("CC_HELD_CFD:"):
-                    label = "Capital Chronicle held " + LABELS.get(market, market) + " price proxy"
-                elif series:
-                    label = str(series).replace("|", "/")
-                else:
-                    label = "No price series"
-                if "cfd" in label.casefold():
-                    label = "Capital Chronicle held " + LABELS.get(market, market) + " price proxy"
+                label = _public_series_label(series, market)
                 if basis == "BID":
                     label += "; bid quotes"
                 elif basis == "SPOT_TRADE":
                     label += "; spot trades"
                 elif basis == "NATIVE_BROKER_OHLC_UNADJUSTED_BASIS_NOT_EXCHANGE_LAST_OR_MID":
-                    label += "; broker chart close"
+                    label += "; held chart close"
+                if _FORBIDDEN_PUBLIC_COPY_RE.search(label):
+                    raise ValueError("RES4_FORBIDDEN_PUBLIC_TOKEN")
                 cells = []
                 for horizon in HORIZONS:
                     window = row["windows"][horizon]
@@ -112,6 +147,8 @@ def project(table, family):
     if family == "FOMC" and observed == 0:
         body += ("\n\nThe retained Fed rows hold meeting dates but no exact statement or press-conference "
                  "release times. Their measured price changes are unavailable, not zero.")
+    if _FORBIDDEN_PUBLIC_COPY_RE.search(body):
+        raise ValueError("RES4_FORBIDDEN_PUBLIC_TOKEN")
     return {"body_markdown": body, "cell_bindings": bindings, "market_rows": len(selected),
             "observed_moves": observed, "gaps": gaps, "source_data_cutoff_utc": table["as_of_utc"],
             "cc024_yahoo_rows_excluded": excluded_yahoo}

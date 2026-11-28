@@ -331,5 +331,7 @@ def test_the_event_reaction_page_shows_held_nasdaq_rows_and_never_infers_one():
                        "series_id": "mt5_demo_capture:USTEC", "windows": {h: dict(window) for h in reactions.HORIZONS}}]}
     projected = reactions.project(table, "NFP")
     assert "## Payrolls: Nasdaq 100" in projected["body_markdown"]
-    assert "Capital Chronicle broker-price proxy for Nasdaq 100" in projected["body_markdown"]
+    assert "Capital Chronicle held Nasdaq 100 price proxy" in projected["body_markdown"]
+    assert "broker" not in projected["body_markdown"].casefold()
+    assert "mt5" not in projected["body_markdown"].casefold()
     assert reactions.project({**table, "rows": []}, "NFP")["market_rows"] == 0

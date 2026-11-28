@@ -14,6 +14,7 @@ from hashlib import sha256
 import json
 import math
 from pathlib import Path
+import re
 import sqlite3
 from urllib.parse import urlsplit
 
@@ -41,6 +42,25 @@ PLACES = {"US500": 2, "XAUUSD": 2, "EURUSD": 5, "USDJPY": 3, "USOIL": 2, "BTCUSD
 # Public fact ids for the core markets' routing ids (the reply policy names indices SPX and NDX).
 FACT_MARKETS = {"US500": "SPX", "USOIL": "WTI", "USTEC": "NDX"}
 CORE_MARKETS = frozenset({"US500", "XAUUSD", "EURUSD", "USDJPY", "USOIL", "BTCUSD", "USTEC"})
+_PUBLIC_EXTERNAL_PROVIDERS = {
+    "HISTDATA": "HistData",
+    "DUKASCOPY": "Dukascopy",
+    "BINANCE": "Binance",
+    "US_TREASURY": "US Treasury",
+}
+_HELD_DATA_PREFIXES = frozenset({
+    "CC_HELD_CFD",
+    "NATIVE_BROKER",
+    "NATIVE_DAILY_ROUTE",
+    "EXNESS",
+    "EXNESS_DEMO",
+    "DESK_ODDS",
+    "MT5_DEMO_CAPTURE",
+})
+_FORBIDDEN_PUBLIC_COPY_RE = re.compile(
+    r"(?:exness|mt5|yahoo|yfinance|(?<![a-z])cfd(?![a-z])|(?<![a-z])broker(?![a-z]))",
+    re.I,
+)
 
 
 def _digest(value):
@@ -102,17 +122,24 @@ def _bar_source(db, artifact, *, native=False):
         observed, known = row["end_epoch"], source["known_epoch"]
         value = row["value"] if table == "history_points" else row["close"]
         series_id = str(source["series_id"] or "")
-        if series_id.upper().startswith("YAHOO_FINANCE:") or "yahoo" in series_id.casefold():
+        if (series_id.upper().startswith(("YAHOO_FINANCE:", "YFINANCE:"))
+                or "yahoo" in series_id.casefold() or "yfinance" in series_id.casefold()):
             raise ValueError("CC024_YAHOO_PUBLIC_SERIES_PROHIBITED")
-        treasury = series_id.startswith("US_TREASURY:")
-        held_broker = (
-            series_id in {"NATIVE_BROKER", "NATIVE_DAILY_ROUTE"}
-            or series_id.startswith(("EXNESS:", "DESK_ODDS:EXNESS_BROKER_D1"))
-        )
-        if not treasury and not held_broker:
+        prefix = series_id.split(":", 1)[0].strip().upper()
+        treasury = prefix == "US_TREASURY"
+        held_broker = prefix in _HELD_DATA_PREFIXES
+        external = prefix in _PUBLIC_EXTERNAL_PROVIDERS and not treasury
+        if not treasury and not held_broker and not external:
             raise ValueError("REPLY_HELD_SOURCE_ATTRIBUTION_UNRESOLVED")
-        label = LABELS[market][1] if treasury else LABELS[market][1] + " price proxy"
-        attribution = "US Treasury" if treasury else "Held market data"
+        if treasury:
+            label = LABELS[market][1]
+            attribution = "US Treasury"
+        elif external:
+            label = LABELS[market][1]
+            attribution = _PUBLIC_EXTERNAL_PROVIDERS[prefix]
+        else:
+            label = LABELS[market][1] + " price proxy"
+            attribution = "Held market data"
         unit = "percent" if treasury else ("points" if market in {"US500", "USTEC", "DXY"} else "USD")
         if market == "USDJPY":
             unit = "JPY per USD"
@@ -133,6 +160,8 @@ def _bar_source(db, artifact, *, native=False):
     if artifact.get("display") == DISPLAY:
         value = display_value(value, market, unit)
     excerpt = f"{label}: {value} {unit} ({attribution}, {stamp})."
+    if _FORBIDDEN_PUBLIC_COPY_RE.search(excerpt) or _FORBIDDEN_PUBLIC_COPY_RE.search(attribution):
+        raise ValueError("RES4_FORBIDDEN_PUBLIC_TOKEN")
     return _source(excerpt, fact, attribution=attribution, known=known.isoformat(), artifact=artifact)
 
 
@@ -163,23 +192,29 @@ def _reaction_sources(path, *, through_date):
         start, end = datetime.fromisoformat(min(dates)), datetime.fromisoformat(max(dates))
         period = start.strftime("%b %Y") + " to " + end.strftime("%d %b %Y").lstrip("0")
         series, basis = row["series_id"], row["price_basis"]
-        if (str(series or "").upper().startswith("YAHOO_FINANCE:")
-                or str(basis or "").upper().startswith("YAHOO_UNADJUSTED_CHART_OHLC:")
-                or "yahoo" in str(series or "").casefold()):
+        series_s, basis_s = str(series or ""), str(basis or "")
+        if ("yahoo" in series_s.casefold() or "yfinance" in series_s.casefold()
+                or "yahoo" in basis_s.casefold() or "yfinance" in basis_s.casefold()):
             continue
         condition = {"HOT": "hot", "COOL": "cool", "IN_LINE": "in-line"}.get(row["bucket"])
         measure = {"CPI_CORE_MOM": "core CPI", "CPI_HEADLINE_MOM": "headline CPI"}.get(row["measure"])
         if not condition or not measure:
             continue
+        prefix = series_s.split(":", 1)[0].strip().upper()
+        if prefix in _PUBLIC_EXTERNAL_PROVIDERS:
+            provider = _PUBLIC_EXTERNAL_PROVIDERS[prefix]
+        elif prefix in _HELD_DATA_PREFIXES:
+            provider = "Held market data"
+        else:
+            continue
         fact = {"kind": "base_rate", "markets": [LABELS[market][0]], "count": count, "sample_count": total,
                 "period_text": period, "through_date": through_date, "series_id": series, "price_basis": basis,
                 "window": window, "event_dates": sorted(dates), "condition_text": condition + " " + measure,
                 "producer_summary_row": index, "consensus_source": row["consensus_source"], "sample_end_date": max(dates)}
-        prefix = series.split(":", 1)[0]
-        provider = {"HISTDATA": "HistData", "DUKASCOPY": "Dukascopy",
-                    "BINANCE": "Binance", "CC_HELD_CFD": "Held market data"}.get(prefix, prefix)
         excerpt = (f"{LABELS[market][1]} rose after {window[:-1]} minutes in {count} of {total} "
                    f"retained {condition} {measure} days, {period} ({provider}; desk count).")
+        if _FORBIDDEN_PUBLIC_COPY_RE.search(excerpt) or _FORBIDDEN_PUBLIC_COPY_RE.search(provider):
+            raise ValueError("RES4_FORBIDDEN_PUBLIC_TOKEN")
         artifact = {"kind": "reaction_count", "path": str(path), "sha256": sha256(raw).hexdigest(),
                     "through_date": through_date, "producer_summary_row": index}
         sources.append(_source(excerpt, fact, attribution=provider, known=data["as_of_utc"], artifact=artifact))
@@ -194,7 +229,10 @@ def _rate_source(db, artifact):
     payload = json.loads(row["payload"])
     record = payload["record"]
     market, label = RATE_LABELS[record["alias"]]
-    hostname = urlsplit(record["official_url"]).hostname or ""
+    parsed_url = urlsplit(str(record["official_url"]))
+    if (parsed_url.scheme or "").casefold() not in {"http", "https"}:
+        raise ValueError("REPLY_HELD_RATE_OFFICIAL_ATTRIBUTION_UNRESOLVED")
+    hostname = (parsed_url.hostname or "").rstrip(".").casefold()
     official = ("treasury.gov", "newyorkfed.org", "ecb.europa.eu", "mof.go.jp", "boj.or.jp")
     if not any(hostname == h or hostname.endswith("." + h) for h in official):
         raise ValueError("REPLY_HELD_RATE_OFFICIAL_ATTRIBUTION_UNRESOLVED")
@@ -227,7 +265,8 @@ def load(*, now, root=INTAKE, zero_write=False):
                         if table not in db_tables or "history_sources" not in db_tables:
                             continue
                         source = db.execute("SELECT * FROM history_sources WHERE market=? AND known_epoch<=? "
-                                            "AND timeframe=? AND series_id NOT LIKE 'YAHOO_FINANCE:%' "
+                                            "AND timeframe=? AND UPPER(series_id) NOT LIKE '%YAHOO%' "
+                                            "AND UPPER(series_id) NOT LIKE '%YFINANCE%' "
                                             "ORDER BY known_epoch DESC LIMIT 1",
                                             (market, now.timestamp(), "M1" if kind == "history_bar" else "D1")).fetchone()
                         if not source:
@@ -297,7 +336,7 @@ def load(*, now, root=INTAKE, zero_write=False):
     return sources, gaps
 
 
-def resolve(bound):
+def resolve(bound, *, zero_write=False):
     artifact = bound["artifact_binding"]
     if artifact["kind"] == "quote_observation":
         from . import public_market_quote_v1 as public
@@ -311,10 +350,10 @@ def resolve(bound):
         source = next((s for s in _reaction_sources(artifact["path"], through_date=artifact["through_date"])
                        if s["source_id"] == bound["source_id"]), None)
     elif artifact["kind"] == "rate_row":
-        with _connect(artifact["path"]) as db:
+        with _connect(artifact["path"], zero_write=zero_write) as db:
             source = _rate_source(db, artifact)
     else:
-        with _connect(artifact["path"]) as db:
+        with _connect(artifact["path"], zero_write=zero_write) as db:
             source = _bar_source(db, artifact, native=artifact["kind"] == "native_bar")
     if not source or source["source_id"] != bound["source_id"] or source["store_payload_sha256"] != bound["store_payload_sha256"]:
         raise ValueError("REPLY_SOURCE_BINDING_CHANGED")
@@ -347,6 +386,8 @@ def _quote_source(observation):
                    if change is not None else "")
     excerpt = (f"{observation['instrument_name']}: {value} {observation['unit']}{change_text} "
                f"({observation['source']}, {stamp}).")
+    if _FORBIDDEN_PUBLIC_COPY_RE.search(excerpt) or _FORBIDDEN_PUBLIC_COPY_RE.search(str(observation["source"])):
+        raise ValueError("RES4_FORBIDDEN_PUBLIC_TOKEN")
     fact = {"kind": "daily" if is_daily_rate else "session", "markets": [fact_market],
             "as_of_date": as_of_day, "observed_at_utc": observed.isoformat()}
     artifact = {"kind": "quote_observation", "path": observation["observation_path"],
@@ -354,7 +395,7 @@ def _quote_source(observation):
     return _source(excerpt, fact, attribution=observation["source"], known=known.isoformat(), artifact=artifact)
 
 
-def supplement(posts, sources, *, now):
+def supplement(posts, sources, *, now, zero_write=False):
     """Search Main, native M1, held same-session facts, then one public symbol.
 
     Topic/age filtering has already happened. Failed acquisitions leave every
@@ -383,7 +424,7 @@ def supplement(posts, sources, *, now):
                 ("PLAN_STATUS_EXPORT", lambda: prices.plan_status_quote(market, now, prices.PLAN_STATUS_PATH,
                     max_age_seconds=4500, comparison_at=now)),
                 ("BAR_STORE_M1_CLOSE", lambda: prices.bar_store_quote(market, now, prices.BAR_STORE,
-                    max_age_seconds=4500, comparison_at=now)),
+                    max_age_seconds=4500, comparison_at=now, zero_write=zero_write)),
             ):
                 try:
                     q = read()
@@ -436,7 +477,7 @@ def supplement(posts, sources, *, now):
                     attempts.append({"market": market, "source_kind": "HELD_SAME_SESSION_FACT", "status": "USED", "fetch_seconds": 0.})
                     continue
                 try:
-                    observation = public.get(market, now=now)
+                    observation = public.get(market, now=now, zero_write=zero_write)
                     if observation.get("display") != DISPLAY and observation.get("observation_path"):
                         # The same provider bytes, frozen once more with the display marker beside them.
                         observation = public.freeze(

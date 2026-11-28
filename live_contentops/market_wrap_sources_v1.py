@@ -346,6 +346,9 @@ def history_bars_from_sqlite(market, *, as_of, db_path=None, cash_calendar=None,
     latest_known: float | None = None
     rolled_days: list[str] = []
 
+    cal_arg = cash_calendar if isinstance(cash_calendar, dict) else None
+    cal_path = None if cal_arg is not None else (cash_calendar or CASH_CALENDAR)
+
     with quotes._open_readonly_sqlite(path, zero_write=zero_write) as con:
         tables = quotes._sqlite_tables(con)
         # 1) Non-Yahoo D1 bars from history_bars (priority: DESK_ODDS > NATIVE_DAILY_ROUTE > EXNESS:%).
@@ -360,7 +363,8 @@ def history_bars_from_sqlite(market, *, as_of, db_path=None, cash_calendar=None,
                 """SELECT source_id, source_sha256, series_id, known_epoch
                    FROM history_sources
                    WHERE market = ? AND timeframe = 'D1'
-                     AND series_id NOT LIKE 'YAHOO_FINANCE:%'
+                     AND UPPER(series_id) NOT LIKE '%YAHOO%'
+                     AND UPPER(series_id) NOT LIKE '%YFINANCE%'
                      AND known_epoch <= ?""",
                 (db_symbol, as_of_ts),
             ).fetchall()
@@ -382,8 +386,18 @@ def history_bars_from_sqlite(market, *, as_of, db_path=None, cash_calendar=None,
                     try:
                         sday = date.fromisoformat(str(r["session_date"]))
                         cutoff_day = as_of_utc_day if market == "BTCUSD" else as_of_et_day
-                        if sday >= cutoff_day:
+                        if sday > cutoff_day:
                             continue
+                        if sday == cutoff_day:
+                            if market == "BTCUSD":
+                                continue
+                            elif market in CASH_INDEX_MARKETS:
+                                bounds = us_cash_session_bounds(sday, calendar_path=cal_path, calendar=cal_arg)
+                                if bounds is None or as_of_utc < datetime.combine(sday, bounds[1], ET).astimezone(UTC):
+                                    continue
+                            else:
+                                if sday.weekday() >= 5 or as_of_utc < datetime.combine(sday, time(17, 0), ET).astimezone(UTC):
+                                    continue
                         high, low, close = map(quotes._number, (r["high"], r["low"], r["close"]))
                     except (ValueError, TypeError):
                         continue
@@ -428,8 +442,6 @@ def history_bars_from_sqlite(market, *, as_of, db_path=None, cash_calendar=None,
                     deduped[op] = (high, low, close, float(r["known_epoch"]), str(r["source_sha256"]))
 
             grouped: dict[date, list[tuple[int, float, float, float, float, str]]] = {}
-            cal_arg = cash_calendar if isinstance(cash_calendar, dict) else None
-            cal_path = None if cal_arg is not None else (cash_calendar or CASH_CALENDAR)
             for op in sorted(deduped):
                 high, low, close, known_ep, src_sha = deduped[op]
                 open_utc = datetime.fromtimestamp(op, UTC)
@@ -448,11 +460,18 @@ def history_bars_from_sqlite(market, *, as_of, db_path=None, cash_calendar=None,
                     session_close_utc = datetime.combine(sday, close_t, ET).astimezone(UTC)
                     session_done = as_of_utc >= session_close_utc
                 else:
+                    # OP-C38-M2: NY 17:00 ET rollover for non-cash FX/metals/oil.
+                    # Skip weekend dead window (Fri >= 17:00 ET, Saturday, Sun < 17:00 ET);
+                    # map Sun 18:00..23:45 ET into Monday and Mon..Thu >= 17:00 ET into next day.
                     open_et = open_utc.astimezone(ET)
-                    sday = open_et.date()
+                    wd = open_et.weekday()
+                    t_et = open_et.time()
+                    if (wd == 4 and t_et >= time(17, 0)) or wd == 5 or (wd == 6 and t_et < time(17, 0)):
+                        continue
+                    sday = open_et.date() + timedelta(days=1) if t_et >= time(17, 0) else open_et.date()
                     if sday.weekday() >= 5:
                         continue
-                    session_done = sday < as_of_et_day or as_of_utc >= datetime.combine(sday, time(17, 0), ET).astimezone(UTC)
+                    session_done = as_of_utc >= datetime.combine(sday, time(17, 0), ET).astimezone(UTC)
                 if not session_done or sday in bars:
                     continue
                 grouped.setdefault(sday, []).append((op, high, low, close, known_ep, src_sha))

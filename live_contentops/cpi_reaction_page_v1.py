@@ -141,7 +141,65 @@ PUBLIC_LABELS = {
     "RETAINED_LATER_OBSERVATION": "forecast retrieved later",
     "UNAVAILABLE": "Unavailable",
 }
-_YAHOO_TABLE_ROW_RE = re.compile(r"YAHOO_FINANCE:|YAHOO_UNADJUSTED_CHART_OHLC:|yahoo\s+finance", re.I)
+_YAHOO_TABLE_ROW_RE = re.compile(
+    r"YAHOO_FINANCE:|YAHOO_UNADJUSTED_CHART_OHLC:|YFINANCE:|yahoo\s+finance|\byahoo\b|\byfinance\b",
+    re.I,
+)
+_PUBLIC_EXTERNAL_PROVIDERS = {
+    "HISTDATA": "HistData",
+    "DUKASCOPY": "Dukascopy",
+    "BINANCE": "Binance",
+    "US_TREASURY": "US Treasury",
+}
+_HELD_DATA_PREFIXES = frozenset({
+    "CC_HELD_CFD",
+    "NATIVE_BROKER",
+    "NATIVE_DAILY_ROUTE",
+    "EXNESS",
+    "EXNESS_DEMO",
+    "DESK_ODDS",
+    "MT5_DEMO_CAPTURE",
+})
+_HELD_SERIES_TOKEN_RE = re.compile(
+    r"(?<![\w])(?:(CC_HELD_CFD|EXNESS_DEMO|EXNESS|DESK_ODDS|MT5_DEMO_CAPTURE):([A-Za-z0-9_./=-]+)"
+    r"|(NATIVE_BROKER|NATIVE_DAILY_ROUTE)(?::([A-Za-z0-9_./=-]+))?)(?![\w])",
+    re.I,
+)
+_PROVIDER_SERIES_TOKEN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])([A-Za-z][A-Za-z0-9_]{1,31}):([A-Za-z0-9][A-Za-z0-9_./=-]*)"
+)
+_FORBIDDEN_PUBLIC_COPY_RE = re.compile(
+    r"(?:exness|mt5|yahoo|yfinance|(?<![a-z])cfd(?![a-z])|(?<![a-z])broker(?![a-z]))",
+    re.I,
+)
+_MARKET_DISPLAY_TO_KEY = {
+    LABELS[k].casefold(): k
+    for k in ("XAUUSD", "US500", "EURUSD", "USDJPY", "USOIL", "BTCUSD", "USTEC")
+}
+
+
+def _rewrite_held_series_match(match: re.Match) -> str:
+    sym = (match.group(2) or match.group(4) or "").strip()
+    if sym:
+        direct = LABELS.get(f"CC_HELD_CFD:{sym.upper()}")
+        if direct:
+            return direct
+        mapped_key = _MARKET_DISPLAY_TO_KEY.get(sym.casefold())
+        if mapped_key and f"CC_HELD_CFD:{mapped_key}" in LABELS:
+            return LABELS[f"CC_HELD_CFD:{mapped_key}"]
+    return "Held market data"
+
+
+def _rewrite_provider_series_match(match: re.Match) -> str:
+    prefix_raw, sym = match.group(1), match.group(2)
+    prefix = prefix_raw.upper()
+    if prefix in {"HTTP", "HTTPS", "URN", "MAILTO", "SOURCE"}:
+        return match.group(0)
+    if "YAHOO" in prefix or "YFINANCE" in prefix or "yahoo" in sym.casefold() or "yfinance" in sym.casefold():
+        raise ValueError("CC024_YAHOO_PUBLIC_COPY_FORBIDDEN")
+    if prefix in _PUBLIC_EXTERNAL_PROVIDERS:
+        return f"{_PUBLIC_EXTERNAL_PROVIDERS[prefix]} {LABELS.get(sym.upper(), sym)}"
+    raise ValueError(f"CPI_REACTION_UNALLOWED_SERIES_PROVIDER:{prefix}")
 
 
 def digest(text):
@@ -171,14 +229,22 @@ def _filter_yahoo_table(table_md):
 
 
 def reader_names(text, *, final_copy=False):
+    # First rewrite held/broker prefixes (EXNESS:*, EXNESS_DEMO:*, MT5_DEMO_CAPTURE:*,
+    # CC_HELD_CFD:*, NATIVE_BROKER, NATIVE_DAILY_ROUTE, DESK_ODDS:*) before short market
+    # symbol expansion so compound tokens never become e.g. "EXNESS:Gold".
+    text = _HELD_SERIES_TOKEN_RE.sub(_rewrite_held_series_match, text)
     mapping = {**LABELS, **(PUBLIC_LABELS if final_copy else {})}
-    # Replace longest keys first so compound series ids (e.g. CC_HELD_CFD:XAUUSD)
-    # always resolve before short market symbols (e.g. XAUUSD).
+    # Replace longest keys first so compound series ids (e.g. DUKASCOPY:USATECH.IDX/USD)
+    # always resolve before short market symbols (e.g. USTEC).
     for old in sorted(mapping, key=len, reverse=True):
         new = mapping[old]
         text = re.sub(r"(?<![\w])" + re.escape(old) + r"(?![\w])", lambda _: new, text)
-    if re.search(r"\byahoo\b", text, re.I):
+    # Enforce explicit public external provider allowlist on any remaining PREFIX:SYMBOL token.
+    text = _PROVIDER_SERIES_TOKEN_RE.sub(_rewrite_provider_series_match, text)
+    if re.search(r"yahoo|yfinance", text, re.I):
         raise ValueError("CC024_YAHOO_PUBLIC_COPY_FORBIDDEN")
+    if _FORBIDDEN_PUBLIC_COPY_RE.search(text):
+        raise ValueError("RES4_FORBIDDEN_PUBLIC_TOKEN")
     return text
 
 

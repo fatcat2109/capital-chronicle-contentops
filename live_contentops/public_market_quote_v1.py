@@ -24,8 +24,10 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import tempfile
 from time import perf_counter
+import unicodedata
 from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -71,6 +73,13 @@ _LOCAL_BAR_ATTRIBUTION = "Held market data"
 _TREASURY_ATTRIBUTION = "U.S. Department of the Treasury"
 _OFFICIAL_RATE_HOSTS = ("treasury.gov", "newyorkfed.org", "ecb.europa.eu", "mof.go.jp", "boj.or.jp")
 _D1_SERIES_PRIORITY = ("DESK_ODDS:EXNESS_BROKER_D1", "NATIVE_DAILY_ROUTE")
+_MAX_WAL_SNAPSHOT_BYTES = 128 * 1024 * 1024  # 128 MiB cap for bounded zero_write=True audit snapshots
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$",
+    *(f"COM{i}" for i in range(10)),
+    *(f"LPT{i}" for i in range(10)),
+})
 
 
 class QuoteError(ValueError):
@@ -123,31 +132,158 @@ def resolve(path, digest):
     return json.loads(raw)
 
 
-@contextmanager
-def _open_readonly_sqlite(path: Path, *, timeout: float = 5.0, zero_write: bool = False):
-    """WAL-aware read-only SQLite connection.
+def _lstat_if_exists(path: Path):
+    try:
+        return os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
 
-    - When ``-wal`` is absent or 0 bytes: opens directly with ``?mode=ro&immutable=1``
-      so SQLite never creates or mutates ``-wal``/``-shm`` sidecars on an idle/checkpointed
-      ``journal_mode=WAL`` DB.
-    - When ``-wal`` has active uncheckpointed frames (``wal_bytes > 0``):
-      - ``zero_write=True`` copies ``(db, -wal, -shm)`` to a private scratch temp dir
-        and opens the copy read-only so audits see 100% of live uncheckpointed WAL rows
-        with 0-byte / 0-mtime mutation on the source directory.
-      - ``zero_write=False`` (live production fast path) opens directly with ``?mode=ro``
-        + ``PRAGMA query_only = ON`` + ``PRAGMA busy_timeout`` so live readers see 100%
-        of fresh uncheckpointed ``-wal`` bars immediately without copying a 1.1 GB DB.
+
+def _is_symlink_or_junction(st: os.stat_result) -> bool:
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    return bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+
+
+def _sha256_file(path: Path) -> str:
+    h = sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _validate_sqlite_path(path) -> Path:
+    """Pre-resolve Windows/NTFS path firewall (OP-C38-L5 & DA13-T1-M1)."""
+    if isinstance(path, (bytes, bytearray)):
+        raise sqlite3.OperationalError("SQLITE_UNSAFE_PATH_REFUSED:bytes_path")
+    try:
+        raw = os.fspath(path)
+    except TypeError as exc:
+        raise sqlite3.OperationalError(f"SQLITE_UNSAFE_PATH_REFUSED:{type(exc).__name__}") from None
+    if not isinstance(raw, str) or not raw or raw != raw.strip():
+        raise sqlite3.OperationalError("SQLITE_UNSAFE_PATH_REFUSED:empty_or_whitespace")
+    if any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in raw):
+        raise sqlite3.OperationalError("SQLITE_UNSAFE_PATH_REFUSED:control_or_surrogate")
+
+    norm = raw.replace("/", "\\")
+    low = norm.casefold()
+    if norm.startswith("\\\\"):
+        raise sqlite3.OperationalError("SQLITE_UNSAFE_PATH_REFUSED:unc_or_device_prefix")
+    if low.startswith(("\\??\\", "\\global??\\", "\\device\\", "\\globalroot\\")) or "volume{" in low:
+        raise sqlite3.OperationalError("SQLITE_UNSAFE_PATH_REFUSED:nt_object_prefix")
+    if os.name == "nt":
+        if norm.startswith("\\"):
+            raise sqlite3.OperationalError("SQLITE_UNSAFE_PATH_REFUSED:driveless_root")
+        if len(norm) >= 2 and norm[1] == ":" and (not norm[0].isalpha() or len(norm) == 2 or norm[2] != "\\"):
+            raise sqlite3.OperationalError("SQLITE_UNSAFE_PATH_REFUSED:drive_relative_or_invalid_drive")
+
+    rest = norm[2:] if (len(norm) >= 2 and norm[0].isalpha() and norm[1] == ":") else norm
+    if ":" in rest:
+        raise sqlite3.OperationalError("SQLITE_UNSAFE_PATH_REFUSED:ntfs_ads")
+    for seg in rest.split("\\"):
+        if not seg or seg in (".", ".."):
+            continue
+        if seg.endswith(".") or seg.endswith(" "):
+            raise sqlite3.OperationalError("SQLITE_UNSAFE_PATH_REFUSED:trailing_dot_or_space")
+        stem = unicodedata.normalize("NFKC", seg.split(".", 1)[0]).rstrip(" ").upper()
+        if stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+            raise sqlite3.OperationalError(f"SQLITE_UNSAFE_PATH_REFUSED:reserved_device:{stem}")
+
+    # Check both raw and abspath ancestor chains for live or broken symlinks / NTFS junctions
+    # BEFORE calling Path.resolve(strict=True) so junctions cannot spoof sidecar checks.
+    seen: set[str] = set()
+    for candidate_root in (Path(raw), Path(os.path.abspath(raw))):
+        cur = candidate_root
+        while True:
+            key = str(cur)
+            if key not in seen:
+                seen.add(key)
+                st = _lstat_if_exists(cur)
+                if st is not None and _is_symlink_or_junction(st):
+                    raise sqlite3.OperationalError(f"SQLITE_UNSAFE_PATH_REFUSED:reparse_point:{cur.name or cur}")
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+
+    resolved = Path(raw).resolve(strict=True)
+    st_res = os.lstat(resolved)
+    if _is_symlink_or_junction(st_res) or not stat.S_ISREG(st_res.st_mode):
+        raise sqlite3.OperationalError(f"SQLITE_UNSAFE_PATH_REFUSED:not_regular_file:{resolved.name}")
+    return resolved
+
+
+@contextmanager
+def _open_readonly_sqlite(
+    path: Path,
+    *,
+    timeout: float = 5.0,
+    zero_write: bool = False,
+    max_snapshot_bytes: int = _MAX_WAL_SNAPSHOT_BYTES,
+):
+    """WAL-aware & rollback-journal-safe read-only SQLite connection (OP-C38-M1 / L5).
+
+    Production default (``zero_write=False``, endorsed under Rule A4):
+    - Live ``bars.sqlite3`` is ~1.1 GiB; copying it per call would breach 0.25s chart
+      timeouts and burn gigabytes per wrap. Keep ``zero_write=False`` for live readers.
+    - ``zero_write=True`` is strictly an opt-in bounded offline/audit mode capped at
+      ``max_snapshot_bytes`` (default 128 MiB) that copies ONLY ``(db, -wal)`` (omitting
+      ``-shm``) with pre/post ``(st_size, st_mtime_ns)`` + ``-wal`` SHA-256 stability checks.
+
+    Journal & lock safety:
+    - Validates raw path pre-resolve (rejects Win32 device, NT ``\\??\\``, UNC, driveless
+      root, NTFS ADS, trailing dot/space, DOS reserved names, and symlinks/NTFS junctions).
+    - Reads DB header ``[18:20]`` (``0202`` WAL vs ``0101`` rollback) and checks all sidecars
+      via ``os.lstat()`` (catching live/broken ``mklink /J`` sidecar junctions and plain dirs).
+    - Unconditionally refuses any hot rollback ``-journal`` (``size > 0`` or non-regular
+      sidecar) with ``sqlite3.OperationalError("SQLITE_HOT_ROLLBACK_JOURNAL_REFUSED:...")``.
+    - NEVER passes ``immutable=1`` when ``-journal`` exists (including 0-byte ``TRUNCATE``
+      ``-journal``) or on ``0101`` rollback DBs under ``zero_write=False`` (uses ``?mode=ro``
+      + ``PRAGMA query_only = ON`` + ``PRAGMA busy_timeout``).
     Always closes the connection deterministically in ``finally:``.
     """
-    resolved = Path(path).resolve()
-    if not resolved.is_file():
-        raise FileNotFoundError(str(resolved))
+    resolved = _validate_sqlite_path(path)
+    st_db = os.lstat(resolved)
+
+    journal = resolved.with_name(resolved.name + "-journal")
     wal = resolved.with_name(resolved.name + "-wal")
-    wal_bytes = wal.stat().st_size if wal.is_file() else 0
+    shm = resolved.with_name(resolved.name + "-shm")
+
+    journal_st = _lstat_if_exists(journal)
+    journal_exists = journal_st is not None
+    if journal_st is not None:
+        if _is_symlink_or_junction(journal_st) or not stat.S_ISREG(journal_st.st_mode):
+            raise sqlite3.OperationalError(f"SQLITE_HOT_ROLLBACK_JOURNAL_REFUSED:{journal.name}")
+        if journal_st.st_size > 0:
+            raise sqlite3.OperationalError(f"SQLITE_HOT_ROLLBACK_JOURNAL_REFUSED:{journal.name}")
+
+    wal_st = _lstat_if_exists(wal)
+    wal_bytes = 0
+    if wal_st is not None:
+        if _is_symlink_or_junction(wal_st) or not stat.S_ISREG(wal_st.st_mode):
+            raise sqlite3.OperationalError(f"SQLITE_UNSAFE_SIDECAR_REFUSED:{wal.name}")
+        wal_bytes = wal_st.st_size
+
+    shm_st = _lstat_if_exists(shm)
+    if shm_st is not None:
+        if _is_symlink_or_junction(shm_st) or not stat.S_ISREG(shm_st.st_mode):
+            raise sqlite3.OperationalError(f"SQLITE_UNSAFE_SIDECAR_REFUSED:{shm.name}")
+
+    if journal_exists and wal_bytes > 0:
+        raise sqlite3.OperationalError(f"SQLITE_HOT_ROLLBACK_JOURNAL_REFUSED:{journal.name}")
+
+    with resolved.open("rb") as fh:
+        header = fh.read(20)
+    has_magic = len(header) >= 20 and header[:16] == b"SQLite format 3\x00"
+    is_wal = has_magic and header[18:20] == b"\x02\x02"
+    is_rollback = has_magic and header[18:20] == b"\x01\x01"
+
     wait_sec = max(0.0, float(timeout))
     busy_ms = int(wait_sec * 1000)
 
-    if wal_bytes == 0:
+    # Reserve immutable=1 strictly for clean WAL (0202, wal_bytes == 0, no -journal)
+    # OR quiescent 0101 rollback DBs under zero_write=True with no -journal present.
+    if not journal_exists and wal_bytes == 0 and (is_wal or (zero_write and is_rollback)):
         con = sqlite3.connect(resolved.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=wait_sec)
         try:
             con.row_factory = sqlite3.Row
@@ -158,23 +294,53 @@ def _open_readonly_sqlite(path: Path, *, timeout: float = 5.0, zero_write: bool 
             con.close()
         return
 
-    if zero_write:
-        with tempfile.TemporaryDirectory(prefix="cc024_ro_wal_") as tmp_dir:
-            dst_db = Path(tmp_dir) / resolved.name
-            shutil.copy2(resolved, dst_db)
-            for suffix in ("-wal", "-shm"):
-                src_side = resolved.with_name(resolved.name + suffix)
-                if src_side.is_file():
-                    shutil.copy2(src_side, dst_db.with_name(dst_db.name + suffix))
+    if zero_write and wal_bytes > 0:
+        cap = int(max_snapshot_bytes)
+        total_bytes = st_db.st_size + wal_bytes
+        if total_bytes > cap:
+            raise sqlite3.OperationalError(
+                f"SQLITE_WAL_SNAPSHOT_TOO_LARGE:{resolved.name}:{total_bytes}>{cap}"
+            )
+        td = tempfile.TemporaryDirectory(prefix="cc024_ro_wal_")
+        con = None
+        try:
+            dst_db = Path(td.name) / resolved.name
+            dst_wal = Path(td.name) / wal.name
+            for _attempt in range(2):
+                if _lstat_if_exists(journal) is not None:
+                    raise sqlite3.OperationalError(f"SQLITE_HOT_ROLLBACK_JOURNAL_REFUSED:{journal.name}")
+                st_db_1 = os.lstat(resolved)
+                st_wal_1 = os.lstat(wal)
+                if st_db_1.st_size + st_wal_1.st_size > cap:
+                    raise sqlite3.OperationalError(
+                        f"SQLITE_WAL_SNAPSHOT_TOO_LARGE:{resolved.name}:{st_db_1.st_size + st_wal_1.st_size}>{cap}"
+                    )
+                wal_sha_1 = _sha256_file(wal)
+                shutil.copy2(resolved, dst_db)
+                shutil.copy2(wal, dst_wal)
+                st_db_2 = os.lstat(resolved)
+                st_wal_2 = os.lstat(wal)
+                wal_sha_2 = _sha256_file(wal)
+                if (
+                    st_db_1.st_size == st_db_2.st_size
+                    and st_db_1.st_mtime_ns == st_db_2.st_mtime_ns
+                    and st_wal_1.st_size == st_wal_2.st_size
+                    and st_wal_1.st_mtime_ns == st_wal_2.st_mtime_ns
+                    and wal_sha_1 == wal_sha_2
+                ):
+                    break
+            else:
+                raise sqlite3.OperationalError(f"SQLITE_WAL_SNAPSHOT_CONCURRENT_MUTATION:{resolved.name}")
             con = sqlite3.connect(dst_db.as_uri() + "?mode=ro", uri=True, timeout=wait_sec)
-            try:
-                con.row_factory = sqlite3.Row
-                con.execute("PRAGMA query_only = ON")
-                con.execute(f"PRAGMA busy_timeout = {busy_ms}")
-                con.execute("PRAGMA temp_store = MEMORY")
-                yield con
-            finally:
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA query_only = ON")
+            con.execute(f"PRAGMA busy_timeout = {busy_ms}")
+            con.execute("PRAGMA temp_store = MEMORY")
+            yield con
+        finally:
+            if con is not None:
                 con.close()
+            td.cleanup()
         return
 
     con = sqlite3.connect(resolved.as_uri() + "?mode=ro", uri=True, timeout=wait_sec)
@@ -200,17 +366,60 @@ def _d1_series_rank(series_id: str) -> int:
     return len(_D1_SERIES_PRIORITY) + 1
 
 
+def _split_cash_calendar(cash_calendar):
+    if isinstance(cash_calendar, dict):
+        return None, cash_calendar
+    return (CASH_CALENDAR if cash_calendar is None else cash_calendar), None
+
+
+def _fx_session_day_et(open_epoch: int) -> date:
+    """NY 17:00 ET rollover session date for non-cash FX/metals/energy M15 bars (OP-C38-M4)."""
+    open_et = datetime.fromtimestamp(int(open_epoch), timezone.utc).astimezone(ET)
+    wd = open_et.weekday()
+    t = open_et.time()
+    if wd == 4 and t >= time(17, 0):
+        return open_et.date()
+    if wd == 5:
+        return open_et.date() - timedelta(days=1)
+    if wd == 6 and t < time(17, 0):
+        return open_et.date() - timedelta(days=2)
+    if t >= time(17, 0):
+        return open_et.date() + timedelta(days=1)
+    return open_et.date()
+
+
+def _prior_fx_close_utc(session_day: date) -> datetime:
+    """Return the NY 17:00 ET close timestamp of the trading session strictly before session_day."""
+    prior = session_day - timedelta(days=1)
+    while prior.weekday() >= 5:
+        prior -= timedelta(days=1)
+    return datetime.combine(prior, time(17, 0), ET).astimezone(timezone.utc)
+
+
+def _bar_session_day(market: str, open_epoch: int) -> date:
+    """Derive a completed M15 bar's session date from bar start (open_epoch), never open_epoch + 900."""
+    if market == "BTCUSD":
+        return datetime.fromtimestamp(int(open_epoch), timezone.utc).date()
+    if market in {"US500", "USTEC"}:
+        return datetime.fromtimestamp(int(open_epoch), timezone.utc).astimezone(ET).date()
+    return _fx_session_day_et(open_epoch)
+
+
 def _us_trading_days_between(older_day: date, newer_day: date, *, calendar_path=None, calendar=None) -> int:
     """Count US cash/bond business days strictly after older_day up to newer_day."""
     if newer_day <= older_day:
         return 0
     from .publication_image_contract_v1 import us_cash_session_bounds
 
-    cal_path = CASH_CALENDAR if calendar_path is None else calendar_path
+    if calendar is None and isinstance(calendar_path, dict):
+        cal_path, cal_dict = None, calendar_path
+    else:
+        cal_path = CASH_CALENDAR if calendar_path is None else calendar_path
+        cal_dict = calendar
     count = 0
     cursor = older_day + timedelta(days=1)
     while cursor <= newer_day:
-        if us_cash_session_bounds(cursor, calendar_path=cal_path, calendar=calendar) is not None:
+        if us_cash_session_bounds(cursor, calendar_path=cal_path, calendar=cal_dict) is not None:
             count += 1
         cursor += timedelta(days=1)
     return count
@@ -245,8 +454,14 @@ def _lock(path):
 
 
 def _assert_url_allowed(url):
-    """Permanently forbid any Yahoo Finance HTTP hostname (CC-024)."""
-    host = (urlsplit(str(url)).hostname or "").casefold()
+    """Permanently forbid non-HTTP(S) schemes and any Yahoo Finance HTTP hostname (CC-024 / OP-C38-M5)."""
+    parsed = urlsplit(str(url))
+    scheme = (parsed.scheme or "").casefold()
+    if scheme not in {"http", "https"}:
+        raise QuoteError("CC024_URL_SCHEME_FORBIDDEN", scheme=scheme)
+    host = (parsed.hostname or "").rstrip(".").casefold()
+    if not host:
+        raise QuoteError("CC024_URL_HOST_INVALID")
     if host == "yahoo.com" or host.endswith(".yahoo.com"):
         raise QuoteError("CC024_YAHOO_HTTP_FORBIDDEN", host=host)
 
@@ -264,8 +479,13 @@ def http_read(url):
 
 
 def _number(value):
-    result = float(value)
-    if isinstance(value, bool) or not math.isfinite(result) or result <= 0:
+    if isinstance(value, bool):
+        raise QuoteError("PUBLIC_QUOTE_VALUE_INVALID")
+    try:
+        result = float(value)
+    except (ValueError, TypeError, OverflowError):
+        raise QuoteError("PUBLIC_QUOTE_VALUE_INVALID") from None
+    if not math.isfinite(result) or result <= 0:
         raise QuoteError("PUBLIC_QUOTE_VALUE_INVALID")
     return result
 
@@ -338,44 +558,55 @@ def parse(market, raw, *, received_at, seconds, allow_cnbc_dxy_fallback: bool = 
 
 
 def _prior_close_from_db(con: sqlite3.Connection, tables: set[str], db_symbol: str, obs_day_iso: str,
-                         now_ts: float, *, market: str) -> float | None:
+                         now_ts: float, *, market: str, cash_calendar=None) -> float | None:
     """Find the most recent completed prior-session close strictly before obs_day_iso (non-Yahoo)."""
     best_day: str | None = None
     best_close: float | None = None
+    cal_path, cal_dict = _split_cash_calendar(cash_calendar)
 
     if "history_bars" in tables and "history_sources" in tables:
         has_hist_invalid = "history_invalid" in tables
         sources = con.execute(
             """SELECT source_id, series_id, known_epoch FROM history_sources
                WHERE market = ? AND timeframe = 'D1'
-                 AND series_id NOT LIKE 'YAHOO_FINANCE:%'
+                 AND UPPER(series_id) NOT LIKE '%YAHOO%'
+                 AND UPPER(series_id) NOT LIKE '%YFINANCE%'
                  AND known_epoch <= ?""",
             (db_symbol, now_ts),
         ).fetchall()
         sources = sorted(sources, key=lambda s: (_d1_series_rank(str(s["series_id"])), -float(s["known_epoch"])))
         seen_by_day: dict[str, float] = {}
+        cash_bounds_fn = None
+        if market in {"US500", "USTEC"}:
+            from .publication_image_contract_v1 import us_cash_session_bounds as cash_bounds_fn
         for src in sources:
             invalid_clause = (
                 "AND NOT EXISTS (SELECT 1 FROM history_invalid i "
                 "WHERE i.source_id = b.source_id AND i.open_epoch = b.open_epoch)"
                 if has_hist_invalid else ""
             )
-            row = con.execute(
+            rows = con.execute(
                 f"""SELECT b.session_date, b.high, b.low, b.close
                     FROM history_bars b
                     WHERE b.source_id = ? AND b.session_date < ? AND b.end_epoch <= ?
                       {invalid_clause}
-                    ORDER BY b.session_date DESC, b.open_epoch DESC LIMIT 1""",
+                    ORDER BY b.session_date DESC, b.open_epoch DESC LIMIT 16""",
                 (src["source_id"], obs_day_iso, now_ts),
-            ).fetchone()
-            if not row:
-                continue
-            try:
-                high, low, close = map(_number, (row["high"], row["low"], row["close"]))
-            except QuoteError:
-                continue
-            if low <= close <= high and row["session_date"] not in seen_by_day:
-                seen_by_day[row["session_date"]] = close
+            ).fetchall()
+            for row in rows:
+                try:
+                    sday = str(row["session_date"])
+                    sday_obj = date.fromisoformat(sday)
+                    if cash_bounds_fn is not None and cash_bounds_fn(
+                        sday_obj, calendar_path=cal_path, calendar=cal_dict
+                    ) is None:
+                        continue
+                    high, low, close = map(_number, (row["high"], row["low"], row["close"]))
+                except (QuoteError, ValueError, TypeError):
+                    continue
+                if low <= close <= high and sday not in seen_by_day:
+                    seen_by_day[sday] = close
+                    break
         if seen_by_day:
             best_day = max(seen_by_day)
             best_close = seen_by_day[best_day]
@@ -389,9 +620,11 @@ def _prior_close_from_db(con: sqlite3.Connection, tables: set[str], db_symbol: s
             cutoff_ts = datetime.combine(obs_d, time(0, 0), timezone.utc).timestamp()
         elif market in {"US500", "USTEC"}:
             from .publication_image_contract_v1 import _prior_us_cash_close
-            cutoff_ts = _prior_us_cash_close(obs_d - timedelta(days=1), calendar_path=CASH_CALENDAR).timestamp()
+            cutoff_ts = _prior_us_cash_close(
+                obs_d - timedelta(days=1), calendar_path=cal_path, calendar=cal_dict
+            ).timestamp()
         else:
-            cutoff_ts = datetime.combine(obs_d, time(0, 0), ET).astimezone(timezone.utc).timestamp()
+            cutoff_ts = _prior_fx_close_utc(obs_d).timestamp()
         invalid_clause = (
             "AND NOT EXISTS (SELECT 1 FROM invalid_bars i "
             "WHERE i.source_sha256 = b.source_sha256 AND i.symbol = b.symbol AND i.open_epoch = b.open_epoch)"
@@ -410,8 +643,7 @@ def _prior_close_from_db(con: sqlite3.Connection, tables: set[str], db_symbol: s
             try:
                 high, low, close = map(_number, (m15_row["high"], m15_row["low"], m15_row["close"]))
                 if low <= close <= high:
-                    end_dt = datetime.fromtimestamp(int(m15_row["open_epoch"]) + 900, timezone.utc)
-                    m15_day = (end_dt.date() if market == "BTCUSD" else end_dt.astimezone(ET).date()).isoformat()
+                    m15_day = _bar_session_day(market, int(m15_row["open_epoch"])).isoformat()
                     if m15_day < obs_day_iso and (best_day is None or m15_day > best_day):
                         best_day = m15_day
                         best_close = close
@@ -421,7 +653,7 @@ def _prior_close_from_db(con: sqlite3.Connection, tables: set[str], db_symbol: s
 
 
 def _fetch_local_bar_quote(market: str, *, now: datetime, reference_at=None, closed_cash_index: bool = False,
-                           bars_db=None, seconds: float = 0.0, zero_write: bool = False) -> dict:
+                           bars_db=None, cash_calendar=None, seconds: float = 0.0, zero_write: bool = False) -> dict:
     """Resolve a market quote from held SQLite bars (M15 NATIVE_BROKER deduped -> non-Yahoo D1)."""
     _, db_symbol, label, unit, instrument_type = SYMBOLS[market]
     db_path = Path(BARS_DB if bars_db is None else bars_db)
@@ -456,8 +688,11 @@ def _fetch_local_bar_quote(market: str, *, now: datetime, reference_at=None, clo
                         raise QuoteError("PUBLIC_QUOTE_VALUE_INVALID", market=market, source_symbol=db_symbol)
                     observed = datetime.fromtimestamp(int(row["open_epoch"]) + 900, timezone.utc)
                     known = datetime.fromtimestamp(float(row["known_epoch"]), timezone.utc)
-                    obs_day_iso = (observed.date() if market == "BTCUSD" else observed.astimezone(ET).date()).isoformat()
-                    prior = _prior_close_from_db(con, tables, db_symbol, obs_day_iso, now_ts, market=market)
+                    obs_day_iso = _bar_session_day(market, int(row["open_epoch"])).isoformat()
+                    prior = _prior_close_from_db(
+                        con, tables, db_symbol, obs_day_iso, now_ts,
+                        market=market, cash_calendar=cash_calendar,
+                    )
                     delta = Decimal(str(close)) - Decimal(str(prior)) if prior is not None else None
                     meta_digest = sha256(canonical({
                         "db_symbol": db_symbol, "open_epoch": int(row["open_epoch"]),
@@ -495,7 +730,8 @@ def _fetch_local_bar_quote(market: str, *, now: datetime, reference_at=None, clo
                 sources = con.execute(
                     """SELECT source_id, source_sha256, series_id, known_epoch FROM history_sources
                        WHERE market = ? AND timeframe = 'D1'
-                         AND series_id NOT LIKE 'YAHOO_FINANCE:%'
+                         AND UPPER(series_id) NOT LIKE '%YAHOO%'
+                         AND UPPER(series_id) NOT LIKE '%YFINANCE%'
                          AND known_epoch <= ?""",
                     (db_symbol, now_ts),
                 ).fetchall()
@@ -575,179 +811,192 @@ def _fetch_local_bar_quote(market: str, *, now: datetime, reference_at=None, clo
     raise QuoteError("PUBLIC_QUOTE_LOCAL_BAR_UNAVAILABLE", market=market, source_symbol=db_symbol)
 
 
-def _fetch_local_official_rate(market: str, *, now: datetime, rates_db=None, bars_db=None,
+def _fetch_local_official_rate(market: str, *, now: datetime, reference_at=None, rates_db=None, bars_db=None,
                                seconds: float = 0.0, zero_write: bool = False) -> dict:
     """Resolve US2Y/US10Y from local public-domain US Treasury observations (Trap 4)."""
     _, symbol, label, unit, instrument_type = SYMBOLS[market]
     r_path = Path(RATES_DB if rates_db is None else rates_db)
     b_path = Path(BARS_DB if bars_db is None else bars_db)
+    ref_dt = utc(reference_at) if reference_at is not None else now
+    ref_et_day = ref_dt.astimezone(ET).date()
+    ref_et_day_iso = ref_et_day.isoformat()
+    end_limit = min(now.timestamp(), ref_dt.timestamp())
 
     # 1) Primary: observations.sqlite3 (family='direct_rates', series='US2Y'|'US10Y').
-    if r_path.is_file():
-        try:
-            with _open_readonly_sqlite(r_path, zero_write=zero_write) as con:
-                tables = _sqlite_tables(con)
-                if "observations" in tables:
-                    rows = con.execute(
-                        """SELECT observation_date, known_at, version, payload
-                           FROM observations
-                           WHERE family = 'direct_rates' AND series = ?
-                           ORDER BY observation_date DESC, known_at DESC
-                           LIMIT 64""",
-                        (symbol,),
-                    ).fetchall()
-                    by_day: dict[str, dict] = {}
-                    for r in rows:
-                        try:
-                            payload = json.loads(r["payload"])
-                            record = payload["record"]
-                            known = max(
-                                utc(r["known_at"]),
-                                utc(payload.get("store_available_at_utc", r["known_at"])),
-                            )
-                            if known > now:
-                                continue
-                            official_url = str(record.get("official_url") or "")
-                            host = (urlsplit(official_url).hostname or "").casefold()
-                            if not any(host == h or host.endswith("." + h) for h in _OFFICIAL_RATE_HOSTS):
-                                continue
-                            val = _number(record["value"])
-                            obs_day = str(record.get("reference_period") or r["observation_date"])
-                            date.fromisoformat(obs_day)
-                            prev = by_day.get(obs_day)
-                            if prev is None or known > prev["known"]:
-                                by_day[obs_day] = {
-                                    "observation_date": obs_day,
-                                    "value": val,
-                                    "unit": str(record.get("unit") or unit),
-                                    "known": known,
-                                    "official_url": official_url,
-                                    "attribution": str((record.get("rights") or {}).get("attribution") or _TREASURY_ATTRIBUTION),
-                                    "version": str(r["version"]),
-                                }
-                        except (ValueError, KeyError, TypeError):
+    try:
+        with _open_readonly_sqlite(r_path, zero_write=zero_write) as con:
+            tables = _sqlite_tables(con)
+            if "observations" in tables:
+                rows = con.execute(
+                    """SELECT observation_date, known_at, version, payload
+                       FROM observations
+                       WHERE family = 'direct_rates' AND series = ?
+                         AND observation_date <= ?
+                       ORDER BY observation_date DESC, known_at DESC
+                       LIMIT 64""",
+                    (symbol, ref_et_day_iso),
+                ).fetchall()
+                by_day: dict[str, dict] = {}
+                for r in rows:
+                    try:
+                        payload = json.loads(r["payload"])
+                        record = payload["record"]
+                        known = max(
+                            utc(r["known_at"]),
+                            utc(payload.get("store_available_at_utc", r["known_at"])),
+                        )
+                        if known > now:
                             continue
-                    if by_day:
-                        ordered = sorted(by_day, reverse=True)
-                        latest = by_day[ordered[0]]
-                        prior = by_day[ordered[1]]["value"] if len(ordered) > 1 else None
-                        obs_day_obj = date.fromisoformat(latest["observation_date"])
-                        bench_close = datetime.combine(obs_day_obj, time(16, 0), ET).astimezone(timezone.utc)
-                        observed = min(latest["known"], bench_close)
-                        delta = Decimal(str(latest["value"])) - Decimal(str(prior)) if prior is not None else None
-                        meta_digest = sha256(canonical({
-                            "market": market, "observation_date": latest["observation_date"],
-                            "value": latest["value"], "version": latest["version"],
-                        })).hexdigest()
-                        return {
-                            "schema": "contentops.public_quote.v1",
-                            "market": market,
-                            "source": latest["attribution"],
-                            "source_exchange": "US_TREASURY",
-                            "source_kind": "PUBLIC_ON_DEMAND_QUOTE",
-                            "source_url": latest["official_url"],
-                            "source_symbol": symbol,
-                            "source_version": latest["version"],
-                            "observation_date": latest["observation_date"],
-                            "freshness_basis": "US_BUSINESS_DAYS",
-                            "instrument_name": label,
-                            "instrument_type": instrument_type,
-                            "value": float(latest["value"]),
-                            "value_text": str(latest["value"]),
-                            "unit": unit,
-                            "prior_close": float(prior) if prior is not None else None,
-                            "day_change": float(delta) if delta is not None else None,
-                            "day_change_text": str(delta) if delta is not None else None,
-                            "day_change_pct": float(delta / Decimal(str(prior)) * 100) if delta is not None and prior else None,
-                            "change_unit": "percentage points",
-                            "observed_at_utc": observed.isoformat(),
-                            "known_at_utc": latest["known"].isoformat(),
-                            "fetch_seconds": seconds,
-                            "response_sha256": meta_digest,
-                        }
-        except sqlite3.Error as exc:
-            raise QuoteError("PUBLIC_QUOTE_OFFICIAL_RATE_UNREADABLE:" + type(exc).__name__,
-                             market=market, source_symbol=symbol) from None
+                        official_url = str(record.get("official_url") or "")
+                        parsed_url = urlsplit(official_url)
+                        if (parsed_url.scheme or "").casefold() not in {"http", "https"}:
+                            continue
+                        host = (parsed_url.hostname or "").rstrip(".").casefold()
+                        if not any(host == h or host.endswith("." + h) for h in _OFFICIAL_RATE_HOSTS):
+                            continue
+                        val = _number(record["value"])
+                        obs_day = str(record.get("reference_period") or r["observation_date"])
+                        obs_day_obj = date.fromisoformat(obs_day)
+                        if obs_day_obj > ref_et_day:
+                            continue
+                        prev = by_day.get(obs_day)
+                        if prev is None or known > prev["known"]:
+                            by_day[obs_day] = {
+                                "observation_date": obs_day,
+                                "value": val,
+                                "unit": str(record.get("unit") or unit),
+                                "known": known,
+                                "official_url": official_url,
+                                "attribution": str((record.get("rights") or {}).get("attribution") or _TREASURY_ATTRIBUTION),
+                                "version": str(r["version"]),
+                            }
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                if by_day:
+                    ordered = sorted(by_day, reverse=True)
+                    latest = by_day[ordered[0]]
+                    prior = by_day[ordered[1]]["value"] if len(ordered) > 1 else None
+                    obs_day_obj = date.fromisoformat(latest["observation_date"])
+                    bench_close = datetime.combine(obs_day_obj, time(16, 0), ET).astimezone(timezone.utc)
+                    observed = min(latest["known"], bench_close)
+                    delta = Decimal(str(latest["value"])) - Decimal(str(prior)) if prior is not None else None
+                    meta_digest = sha256(canonical({
+                        "market": market, "observation_date": latest["observation_date"],
+                        "value": latest["value"], "version": latest["version"],
+                    })).hexdigest()
+                    return {
+                        "schema": "contentops.public_quote.v1",
+                        "market": market,
+                        "source": latest["attribution"],
+                        "source_exchange": "US_TREASURY",
+                        "source_kind": "PUBLIC_ON_DEMAND_QUOTE",
+                        "source_url": latest["official_url"],
+                        "source_symbol": symbol,
+                        "source_version": latest["version"],
+                        "observation_date": latest["observation_date"],
+                        "freshness_basis": "US_BUSINESS_DAYS",
+                        "instrument_name": label,
+                        "instrument_type": instrument_type,
+                        "value": float(latest["value"]),
+                        "value_text": str(latest["value"]),
+                        "unit": unit,
+                        "prior_close": float(prior) if prior is not None else None,
+                        "day_change": float(delta) if delta is not None else None,
+                        "day_change_text": str(delta) if delta is not None else None,
+                        "day_change_pct": float(delta / Decimal(str(prior)) * 100) if delta is not None and prior else None,
+                        "change_unit": "percentage points",
+                        "observed_at_utc": observed.isoformat(),
+                        "known_at_utc": latest["known"].isoformat(),
+                        "fetch_seconds": seconds,
+                        "response_sha256": meta_digest,
+                    }
+    except FileNotFoundError:
+        pass
+    except sqlite3.Error as exc:
+        raise QuoteError("PUBLIC_QUOTE_OFFICIAL_RATE_UNREADABLE:" + type(exc).__name__,
+                         market=market, source_symbol=symbol) from None
 
     # 2) Fallback: bars.sqlite3 history_points (US_TREASURY:BC_2YEAR / US_TREASURY:BC_10YEAR).
-    if b_path.is_file():
-        try:
-            with _open_readonly_sqlite(b_path, zero_write=zero_write) as con:
-                tables = _sqlite_tables(con)
-                if "history_points" in tables and "history_sources" in tables:
-                    has_hist_invalid = "history_invalid" in tables
-                    invalid_clause = (
-                        "AND NOT EXISTS (SELECT 1 FROM history_invalid i "
-                        "WHERE i.source_id = hp.source_id AND i.open_epoch = hp.open_epoch)"
-                        if has_hist_invalid else ""
-                    )
-                    rows = con.execute(
-                        f"""SELECT hs.source_id, hs.source_sha256, hs.series_id, hs.known_epoch,
-                                   hp.open_epoch, hp.end_epoch, hp.session_date, hp.value
-                            FROM history_points hp
-                            JOIN history_sources hs ON hs.source_id = hp.source_id
-                            WHERE hs.market = ? AND hs.series_id LIKE 'US_TREASURY:%'
-                              AND hs.known_epoch <= ? AND hp.end_epoch <= ?
-                              {invalid_clause}
-                            ORDER BY hp.session_date DESC, hs.known_epoch DESC
-                            LIMIT 16""",
-                        (symbol, now.timestamp(), now.timestamp()),
-                    ).fetchall()
-                    by_day: dict[str, dict] = {}
-                    for r in rows:
-                        try:
-                            val = _number(r["value"])
-                            sday = str(r["session_date"])
-                            date.fromisoformat(sday)
-                        except (QuoteError, ValueError):
-                            continue
-                        if sday not in by_day:
-                            by_day[sday] = {
-                                "session_date": sday,
-                                "value": val,
-                                "end_epoch": int(r["end_epoch"]),
-                                "known_epoch": float(r["known_epoch"]),
-                                "series_id": str(r["series_id"]),
-                                "source_id": str(r["source_id"]),
-                                "source_sha256": str(r["source_sha256"]),
-                            }
-                    if by_day:
-                        ordered = sorted(by_day, reverse=True)
-                        latest = by_day[ordered[0]]
-                        prior = by_day[ordered[1]]["value"] if len(ordered) > 1 else None
-                        known = datetime.fromtimestamp(latest["known_epoch"], timezone.utc)
-                        observed = min(known, datetime.fromtimestamp(latest["end_epoch"], timezone.utc))
-                        delta = Decimal(str(latest["value"])) - Decimal(str(prior)) if prior is not None else None
-                        meta_digest = sha256(canonical(latest)).hexdigest()
-                        return {
-                            "schema": "contentops.public_quote.v1",
-                            "market": market,
-                            "source": _TREASURY_ATTRIBUTION,
-                            "source_exchange": "US_TREASURY",
-                            "source_kind": "PUBLIC_ON_DEMAND_QUOTE",
-                            "source_url": "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml?data=daily_treasury_yield_curve",
-                            "source_symbol": symbol,
-                            "source_series_id": latest["series_id"],
-                            "observation_date": latest["session_date"],
-                            "freshness_basis": "US_BUSINESS_DAYS",
-                            "instrument_name": label,
-                            "instrument_type": instrument_type,
-                            "value": float(latest["value"]),
-                            "value_text": str(latest["value"]),
-                            "unit": unit,
-                            "prior_close": float(prior) if prior is not None else None,
-                            "day_change": float(delta) if delta is not None else None,
-                            "day_change_text": str(delta) if delta is not None else None,
-                            "day_change_pct": float(delta / Decimal(str(prior)) * 100) if delta is not None and prior else None,
-                            "change_unit": "percentage points",
-                            "observed_at_utc": observed.isoformat(),
-                            "known_at_utc": known.isoformat(),
-                            "fetch_seconds": seconds,
-                            "response_sha256": meta_digest,
+    try:
+        with _open_readonly_sqlite(b_path, zero_write=zero_write) as con:
+            tables = _sqlite_tables(con)
+            if "history_points" in tables and "history_sources" in tables:
+                has_hist_invalid = "history_invalid" in tables
+                invalid_clause = (
+                    "AND NOT EXISTS (SELECT 1 FROM history_invalid i "
+                    "WHERE i.source_id = hp.source_id AND i.open_epoch = hp.open_epoch)"
+                    if has_hist_invalid else ""
+                )
+                rows = con.execute(
+                    f"""SELECT hs.source_id, hs.source_sha256, hs.series_id, hs.known_epoch,
+                               hp.open_epoch, hp.end_epoch, hp.session_date, hp.value
+                        FROM history_points hp
+                        JOIN history_sources hs ON hs.source_id = hp.source_id
+                        WHERE hs.market = ? AND hs.series_id LIKE 'US_TREASURY:%'
+                          AND hs.known_epoch <= ? AND hp.end_epoch <= ?
+                          AND hp.session_date <= ?
+                          {invalid_clause}
+                        ORDER BY hp.session_date DESC, hs.known_epoch DESC
+                        LIMIT 16""",
+                    (symbol, now.timestamp(), end_limit, ref_et_day_iso),
+                ).fetchall()
+                by_day: dict[str, dict] = {}
+                for r in rows:
+                    try:
+                        val = _number(r["value"])
+                        sday = str(r["session_date"])
+                        date.fromisoformat(sday)
+                    except (QuoteError, ValueError):
+                        continue
+                    if sday not in by_day:
+                        by_day[sday] = {
+                            "session_date": sday,
+                            "value": val,
+                            "end_epoch": int(r["end_epoch"]),
+                            "known_epoch": float(r["known_epoch"]),
+                            "series_id": str(r["series_id"]),
+                            "source_id": str(r["source_id"]),
+                            "source_sha256": str(r["source_sha256"]),
                         }
-        except sqlite3.Error as exc:
-            raise QuoteError("PUBLIC_QUOTE_OFFICIAL_RATE_UNREADABLE:" + type(exc).__name__,
-                             market=market, source_symbol=symbol) from None
+                if by_day:
+                    ordered = sorted(by_day, reverse=True)
+                    latest = by_day[ordered[0]]
+                    prior = by_day[ordered[1]]["value"] if len(ordered) > 1 else None
+                    known = datetime.fromtimestamp(latest["known_epoch"], timezone.utc)
+                    observed = min(known, datetime.fromtimestamp(latest["end_epoch"], timezone.utc))
+                    delta = Decimal(str(latest["value"])) - Decimal(str(prior)) if prior is not None else None
+                    meta_digest = sha256(canonical(latest)).hexdigest()
+                    return {
+                        "schema": "contentops.public_quote.v1",
+                        "market": market,
+                        "source": _TREASURY_ATTRIBUTION,
+                        "source_exchange": "US_TREASURY",
+                        "source_kind": "PUBLIC_ON_DEMAND_QUOTE",
+                        "source_url": "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/pages/xml?data=daily_treasury_yield_curve",
+                        "source_symbol": symbol,
+                        "source_series_id": latest["series_id"],
+                        "observation_date": latest["session_date"],
+                        "freshness_basis": "US_BUSINESS_DAYS",
+                        "instrument_name": label,
+                        "instrument_type": instrument_type,
+                        "value": float(latest["value"]),
+                        "value_text": str(latest["value"]),
+                        "unit": unit,
+                        "prior_close": float(prior) if prior is not None else None,
+                        "day_change": float(delta) if delta is not None else None,
+                        "day_change_text": str(delta) if delta is not None else None,
+                        "day_change_pct": float(delta / Decimal(str(prior)) * 100) if delta is not None and prior else None,
+                        "change_unit": "percentage points",
+                        "observed_at_utc": observed.isoformat(),
+                        "known_at_utc": known.isoformat(),
+                        "fetch_seconds": seconds,
+                        "response_sha256": meta_digest,
+                    }
+    except FileNotFoundError:
+        pass
+    except sqlite3.Error as exc:
+        raise QuoteError("PUBLIC_QUOTE_OFFICIAL_RATE_UNREADABLE:" + type(exc).__name__,
+                         market=market, source_symbol=symbol) from None
 
     raise QuoteError("PUBLIC_QUOTE_OFFICIAL_RATE_UNAVAILABLE", market=market, source_symbol=symbol)
 
@@ -851,7 +1100,8 @@ def get(market, *, now=None, root=None, fetch=True, max_age_seconds=4500, refere
                                     allow_cnbc_dxy_fallback=True)
             elif provider == "LOCAL_OFFICIAL_RATES":
                 observation = _fetch_local_official_rate(
-                    market, now=started_at, rates_db=rates_db, bars_db=bars_db, seconds=0.0,
+                    market, now=started_at, reference_at=reference_at,
+                    rates_db=rates_db, bars_db=bars_db, seconds=0.0,
                     zero_write=zero_write,
                 )
                 seconds = perf_counter() - began
@@ -860,7 +1110,8 @@ def get(market, *, now=None, root=None, fetch=True, max_age_seconds=4500, refere
             else:
                 observation = _fetch_local_bar_quote(
                     market, now=started_at, reference_at=reference_at,
-                    closed_cash_index=closed_cash_index, bars_db=bars_db, seconds=0.0,
+                    closed_cash_index=closed_cash_index, bars_db=bars_db,
+                    cash_calendar=cash_calendar, seconds=0.0,
                     zero_write=zero_write,
                 )
                 seconds = perf_counter() - began

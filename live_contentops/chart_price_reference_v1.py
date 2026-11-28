@@ -161,14 +161,14 @@ def bar_store_quote(market, captured_at, path, *, max_age_seconds=contract.QUOTE
     return min(candidates, key=lambda q: q["age_seconds"])
 
 
-def public_chart_quote(market, captured_at):
+def public_chart_quote(market, captured_at, *, zero_write=False):
     """Read only: acquire BEFORE the download, never backdate a later HTTP read."""
     from . import public_market_quote_v1 as public
     at, closed = contract.comparison_clock(market, captured_at)
     closed_cash_index = bool(closed and market in contract.CASH_INDEX_MARKETS)
     observation = public.get(market, now=captured_at, fetch=False,
         max_age_seconds=contract.QUOTE_SKEW_SECONDS, reference_at=at,
-        closed_cash_index=closed_cash_index)
+        closed_cash_index=closed_cash_index, zero_write=zero_write)
     return _reference(market, captured_at, observation["value"], observation["observed_at_utc"],
         observation["known_at_utc"], source_kind="PUBLIC_ON_DEMAND_QUOTE",
         source=observation["source"], source_path=observation["observation_path"],
@@ -178,14 +178,14 @@ def public_chart_quote(market, captured_at):
         price_basis="chart_futures" if market == "USOIL" else "public_" + observation["instrument_type"].lower())
 
 
-def prepare_chart_quote(market, *, now=None):
+def prepare_chart_quote(market, *, now=None, zero_write=False):
     """The existing capture calls this once, ahead of its image observation."""
     from . import public_market_quote_v1 as public
     now = now or datetime.now(timezone.utc)
     at, closed = contract.comparison_clock(market, now)
     headroom = contract.QUOTE_SKEW_SECONDS if closed else PREPARE_OPEN_MAX_AGE_SECONDS
     for read in (lambda: plan_status_quote(market, now, PLAN_STATUS_PATH, max_age_seconds=headroom),
-                 lambda: bar_store_quote(market, now, BAR_STORE, max_age_seconds=headroom)):
+                 lambda: bar_store_quote(market, now, BAR_STORE, max_age_seconds=headroom, zero_write=zero_write)):
         try:
             read()
             return
@@ -194,19 +194,19 @@ def prepare_chart_quote(market, *, now=None):
     closed_cash_index = bool(closed and market in contract.CASH_INDEX_MARKETS)
     try:
         public.get(market, now=now, max_age_seconds=contract.QUOTE_SKEW_SECONDS,
-                   reference_at=at, closed_cash_index=closed_cash_index)
+                   reference_at=at, closed_cash_index=closed_cash_index, zero_write=zero_write)
     except (OSError, ValueError):
         # The read after capture retains the exact failure. No missing quote veto.
         pass
 
 
-def saved_chart_quote(market, captured_at, *, export_path=None, bar_store=None, root=None):
+def saved_chart_quote(market, captured_at, *, export_path=None, bar_store=None, root=None, zero_write=False):
     """Choose a held reference; an unavailable source never refuses the image."""
     attempts = []
     for kind, read in (
         ("PLAN_STATUS_EXPORT", lambda: plan_status_quote(market, captured_at, export_path or PLAN_STATUS_PATH)),
-        ("BAR_STORE_M1_CLOSE", lambda: bar_store_quote(market, captured_at, bar_store or BAR_STORE)),
-        ("PUBLIC_ON_DEMAND_QUOTE", lambda: public_chart_quote(market, captured_at)),
+        ("BAR_STORE_M1_CLOSE", lambda: bar_store_quote(market, captured_at, bar_store or BAR_STORE, zero_write=zero_write)),
+        ("PUBLIC_ON_DEMAND_QUOTE", lambda: public_chart_quote(market, captured_at, zero_write=zero_write)),
         ("MAIN_SAVED_TICK", lambda: contract.saved_main_quote(market, captured_at, root=root)),
     ):
         try:
