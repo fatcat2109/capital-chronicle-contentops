@@ -1129,23 +1129,111 @@ _POLICY_TARGET_PREFIX_RE = re.compile(
 _CALENDAR_YEAR_TARGET_RE = re.compile(r"^(?:19|20)\d{2}\s+target$", re.IGNORECASE)
 _CALENDAR_YEAR_BARE_TARGET_RE = re.compile(r"^target\s+(?:19|20)\d{2}$", re.IGNORECASE)
 
-_STOP_LOSS_RE = re.compile(
-    r"\b(?:stop[-\s]?loss(?:es)?|broker[-\s]?stop|trailing[-\s]?stop)\b"
+_STOP_LOSS_EXPLICIT_RE = re.compile(
+    r"\b(?:stop[-\s]?loss(?:es)?|broker[-\s]?stop|trailing[-\s]?stop|"
+    r"hard[-\s]?stop|protective[-\s]?stop|initial[-\s]?stop)\b"
     r"|\bSL\s*(?:[:=@]\s*|\s+)" + _PRICE_NUM
-    + r"|(?<!-)\bstop\s+(?:(?:at|below|above|near|around|level\s*[:=@]?)\s+|[:=@]\s*)" + _PRICE_NUM
-    + r"|(?<!-)\bstop\s+" + _NON_YEAR_STANDALONE_PRICE_NUM
-    + r"(?![\d.,%]|\s*[- ]?(?:year|month|day|week|hour|minute|bps?|percent|pct|million|billion|trillion|thousand)\b)",
+    + r"|(?<!-)\bstop\s*(?:level|price|order)\s*(?:[:=@]\s*|\s+(?:(?:at|below|above|near|around|is|of)\s+)?)" + _PRICE_NUM
+    + r"|(?<!-)\bstop\s*[:=@]\s*" + _PRICE_NUM
+    + r"|(?<!-)\bstop\s+(?:(?:at|of|below|above|near|around|to)\s+)?" + _PRICE_NUM
+    + r"\s*(?:pips?|pts?|points?|ticks?|handles?|atr)\b",
     re.IGNORECASE,
 )
 
-_TAKE_PROFIT_RE = re.compile(
-    r"\b(?:take[-\s]?profits?|profit[-\s]?targets?|price[-\s]?targets?|model[-\s]?targets?|target[-\s]?level|target[-\s]?zone)\b"
-    r"|\b(?:our|the\s+plan(?:'s)?|exit)\s+(?:price\s+)?target\b"
+_STOP_LOSS_PROSE_NUM_RE = re.compile(
+    r"(?<!-)\bstop\s+(?:(?:at|below|above|near|around|to)\s+)" + _PRICE_NUM
+    + r"(?!(?:\d|[.,]\d|%)|\s*[- ]?(?:year|month|day|week|hour|minute|bps?|percent|pct|million|billion|trillion|thousand)\b)"
+    + r"|(?<!-)\bstop\s+" + _NON_YEAR_STANDALONE_PRICE_NUM
+    + r"(?!(?:\d|[.,]\d|%)|\s*[- ]?(?:year|month|day|week|hour|minute|bps?|percent|pct|million|billion|trillion|thousand)\b)",
+    re.IGNORECASE,
+)
+
+_STOP_LOSS_RE = _STOP_LOSS_EXPLICIT_RE
+
+_TAKE_PROFIT_EXPLICIT_RE = re.compile(
+    r"\b(?:take[-\s]?profits?|profit[-\s]?targets?|price[-\s]?targets?|model[-\s]?targets?|"
+    r"target[-\s]?level|target[-\s]?zone|upside[-\s]?target|downside[-\s]?target|exit[-\s]?target)\b"
+    r"|\b(?:our|my|the\s+plan(?:'s)?|exit)\s+(?:price\s+)?target\b"
     r"|\bTP\d*\s*(?:[:=@]\s*|\s+)" + _PRICE_NUM
     + r"|\bTP[1-9]\b"
-    r"|\btarget\s*(?:[:=@]\s*|\s+(?:(?:is|of|at|near|around|above|below)\s+)*)" + _PRICE_NUM
-    + r"(?![\d.,%]|\s*(?:percent\b|pct\b|bps?\b|basis\s+points?\b|million\b|billion\b|trillion\b|to\s+\d+(?:\.\d+)?\s*(?:%|percent\b)))"
-    + r"|" + _PRICE_NUM + r"\s+(?:(?:profit|price|model)[-\s]+)?(?:target|take[-\s]+profit)\b",
+    + r"|\btarget\s*[:=@]\s*" + _PRICE_NUM
+    + r"(?!(?:\d|[.,]\d|%)|\s*(?:percent\b|pct\b|bps?\b|basis\s+points?\b|million\b|billion\b|trillion\b))"
+    + r"|\btarget\s+(?:(?:is|of|at|near|around|above|below|to)\s+)*" + _PRICE_NUM
+    + r"\s*(?:pips?|pts?|points?|ticks?|handles?|atr)\b"
+    + r"|" + _PRICE_NUM + r"\s+(?:(?:profit|price|model)[-\s]+)?take[-\s]+profit\b"
+    + r"|" + _PRICE_NUM + r"\s+(?:profit|price|model)[-\s]+target\b",
+    re.IGNORECASE,
+)
+
+_TAKE_PROFIT_PROSE_NUM_RE = re.compile(
+    r"\btarget\s+(?:(?:is|of|at|near|around|above|below|to)\s+)*" + _PRICE_NUM
+    + r"(?!(?:\d|[.,]\d|%)|\s*(?:percent\b|pct\b|bps?\b|basis\s+points?\b|million\b|billion\b|trillion\b|to\s+\d+(?:\.\d+)?\s*(?:%|percent\b)))"
+    + r"|" + _PRICE_NUM + r"\s+target\b",
+    re.IGNORECASE,
+)
+
+_TAKE_PROFIT_RE = _TAKE_PROFIT_EXPLICIT_RE
+
+_PROSE_PRICE_CURRENCY_RE = re.compile(
+    r"[$€£¥]|\b(?:USD|EUR|GBP|JPY|CHF|CAD|AUD|NZD)\b",
+    re.IGNORECASE,
+)
+_PROSE_DECIMAL_QUOTE_RE = re.compile(r"\b\d+(?:,\d{3})*\.\d{2,}\b")
+_PROSE_TRADING_UNIT_SUFFIX_RE = re.compile(
+    r"^\s*(?:(?i:pips?|pts?|points?|ticks?|handles?|atr|usd|eur|gbp|jpy|cents?|"
+    r"per\s+(?:oz|ounce|barrel|bbl|share|contract|coin|btc|eth)|/\s*(?:oz|ounce|barrel|bbl|share))\b|R\b)"
+)
+_PROSE_NON_PRICE_COUNT_SUFFIX_RE = re.compile(
+    r"^\s*(?:(?!(?:gold|silver|crude|oil|wti|brent|fx|forex|spot|futures?|price|pips?|pts?|points?|"
+    r"ticks?|handles?|usd|eur|gbp|jpy|dollars?|cents?|target|stop|entry|exit|long|short)\b)"
+    r"[a-z]+(?:-[a-z]+)?\s+){0,2}"
+    r"(?:homes?|houses?|housing\s+units?|apartments?|dwellings?|jobs?|workers?|employees?|staff|"
+    r"hires?|layoffs?|factories|factory|plants?|facilities|mills?|mines?|refineries|"
+    r"schools?|hospitals?|clinics?|stores?|shops?|branches|offices?|warehouses?|"
+    r"vehicles?|cars?|trucks?|buses?|trains?|flights?|ships?|vessels?|boats?|aircraft|planes?|"
+    r"customers?|clients?|users?|subscribers?|households?|families|residents?|citizens?|"
+    r"students?|patients?|voters?|people|persons?|troops?|soldiers?|acres?|hectares?|"
+    r"megawatts?|gigawatts?|kilowatts?|turbines?|panels?|wells?|tonnes?|tons?|kilograms?|"
+    r"pounds?|liters?|gallons?|pages?|bills?|laws?|rules?|regulations?|firms?|companies|"
+    r"businesses|startups?|projects?|grants?|permits?|visas?|loans?|mortgages?|borrowers?|"
+    r"miles?|kilometers?|km|meters?|feet|days?|weeks?|months?|years?|hours?|minutes?|seconds?|"
+    r"sites?|cities|towns?|counties|districts?|states?|provinces?|countries|nations?|species|trees?|"
+    r"wetlands?|units?\s+of)\b",
+    re.IGNORECASE,
+)
+_PROSE_TRADING_CONTEXT_RE = re.compile(
+    r"\b(?:trade(?:s|d|r|rs)?|trading|setup(?:s)?|"
+    r"(?:long|short|open|closed|trading|trade|core|starter|full|model|book|desk)\s+positions?|"
+    r"entry(?:\s+(?:fill|price|level|point|zone))?|"
+    r"enter(?:ed|ing)?\s+(?:long|short|a\s+trade|the\s+trade|a\s+position|the\s+position|at\s+\d)|"
+    r"exit(?:s|ed|ing)?\s+(?:long|short|trade|position|level|target|at\s+\d)|"
+    r"(?:entry|order)\s+fill|fill(?:s|ed)?\s+(?:at\s+\d|price|level)|"
+    r"(?:stop|limit|market|entry|exit|broker|buy|sell)\s+orders?|"
+    r"(?:buy|sell|stop)\s+limit|"
+    r"(?:go|going|went|stay|staying|remain|open|opened|enter|entered|took|take|hold|holding)\s+(?:long|short)|"
+    r"(?:long|short)\s+(?:position|trade|setup|bias|exposure|gold|silver|oil|crude|wti|brent|btc|bitcoin|"
+    r"eth|spx|s&p|nasdaq|eur|usd|gbp|jpy|fx|xau|xag|us500|ustec|usoil|dxy|stocks?|equities|bonds?|futures?)|"
+    r"(?:buy|sell)\s+(?:zone|level|signal|setup)|"
+    r"bid(?:s)?|ask(?:s)?|"
+    r"break(?:out|down)|on\s+(?:a\s+|the\s+)?break|(?:price|level)\s+break|"
+    r"pullback(?:s)?|retest(?:s|ed|ing)?|rally|rallies|sell-?off|bounce|dip|"
+    r"(?:price|chart|technical|key|major|minor|intraday|daily|weekly|session|near)\s+support|"
+    r"support\s+(?:level|zone|at\s+\d)|resistance|pivot(?:s)?|"
+    r"(?:price|entry|exit|stop|target|key|trigger)\s+levels?|(?:entry|exit|stop|target|buy|sell)\s+zones?|"
+    r"trigger(?:s|ed)?|invalidation|invalidate(?:s|d)?|"
+    r"protect(?:s|ed|ing)?\s+(?:the\s+|our\s+|this\s+)?(?:trade|setup|position|long|short|gain|profit|entry)|"
+    r"risk\s*(?:per\s+trade|reward|to\s+reward|budget|tier|allocation|unit|management)|r\s*[:/]\s*r|"
+    r"upside|downside|bullish|bearish|trail(?:s|ed|ing)?|tighten(?:s|ed|ing)?|widen(?:s|ed|ing)?|"
+    r"book(?:s|ed|ing)?\s+profit|trim(?:s|med|ming)?|scale\s+(?:in|out)|"
+    r"take[-\s]?profits?|stop[-\s]?loss(?:es)?|sl|tp\d*|spot|futures?|perp(?:s)?|"
+    r"cfd(?:s)?|pip(?:s)?|tick(?:s)?|handle(?:s)?|atr|intraday|swing|chart(?:s)?|candle(?:s)?|"
+    r"spread(?:s)?|slippage|price(?:s|d)?|quote(?:s|d)?|"
+    r"gold|silver|xau(?:usd)?|xag(?:usd)?|crude|wti|brent|oil|usoil|ukoil|natgas|natural\s+gas|"
+    r"copper|s&p(?:\s*500)?|spx|us500|nasdaq(?:\s*100)?|ndx|ustec|dow|us30|russell|dax|ftse|nikkei|"
+    r"dxy|dollar\s+index|eur/?usd|usd/?jpy|gbp/?usd|usd/?chf|usd/?cad|aud/?usd|nzd/?usd|"
+    r"eur/?jpy|gbp/?jpy|eur/?gbp|fx|forex|btc(?:usd)?|bitcoin|eth(?:usd)?|ether(?:eum)?|"
+    r"sol(?:usd)?|crypto|treasury|treasuries|bund|gilt|jgb|vix|spy|qqq|gld|uso|"
+    r"nvda|aapl|msft|tsla|meta|amzn|googl?|equities|stocks?|shares?|bonds?)\b",
     re.IGNORECASE,
 )
 
@@ -1873,7 +1961,7 @@ def _safe_path_segment(raw_key: str) -> str:
         for _, pattern in _KELLY_SIZING_LOT_PATTERNS:
             if pattern.search(surface):
                 return _redact_key_segment(raw_key)
-        if _STOP_LOSS_RE.search(surface) or _has_non_policy_take_profit(surface) or _ENTRY_FILL_RE.search(surface):
+        if _has_trading_stop_loss(surface) or _has_non_policy_take_profit(surface) or _ENTRY_FILL_RE.search(surface):
             return _redact_key_segment(raw_key)
         if _ACCOUNT_EQUITY_PNL_EXPLICIT_RE.search(surface) or _has_private_balance_money(surface):
             return _redact_key_segment(raw_key)
@@ -2574,8 +2662,73 @@ def _match_public_odds_clause(clause: str) -> str | None:
     return None
 
 
+def _prose_clause_bounds(text: str, start: int, end: int) -> tuple[int, int]:
+    """Return tight clause boundaries around [start, end) without crossing sentence delimiters."""
+    clause_start = 0
+    for idx in range(start - 1, -1, -1):
+        ch = text[idx]
+        if ch in "\r\n;!?":
+            clause_start = idx + 1
+            break
+        if ch == "." and (idx + 1 >= len(text) or text[idx + 1].isspace()):
+            clause_start = idx + 1
+            break
+    clause_end = len(text)
+    for idx in range(end, len(text)):
+        ch = text[idx]
+        if ch in "\r\n;!?":
+            clause_end = idx
+            break
+        if ch == "." and (idx + 1 >= len(text) or text[idx + 1].isspace()):
+            clause_end = idx
+            break
+    return max(clause_start, start - 64), min(clause_end, end + 64)
+
+
+def _prose_match_has_trading_context(text: str, start: int, end: int, snippet: str) -> bool:
+    """Require price, trading-unit, or clause-local trading/market context for bare prose stop/target numbers."""
+    win_start, win_end = _prose_clause_bounds(text, start, end)
+    after = text[end:win_end]
+    has_currency = bool(_PROSE_PRICE_CURRENCY_RE.search(snippet))
+    has_trading_unit = bool(_PROSE_TRADING_UNIT_SUFFIX_RE.match(after))
+    if not has_currency and not has_trading_unit and _PROSE_NON_PRICE_COUNT_SUFFIX_RE.match(after):
+        return False
+    if has_currency or has_trading_unit:
+        return True
+    if _PROSE_DECIMAL_QUOTE_RE.search(snippet):
+        return True
+    before_and_after = f"{text[win_start:start]} {after}"
+    if _PROSE_TRADING_CONTEXT_RE.search(before_and_after):
+        return True
+    # Also detect verbs like 'set stop 3950' or 'move stop to 3950' spanning across the match boundary.
+    window = text[win_start:win_end]
+    if re.search(
+        r"\b(?:set|place|move|raise|lower|trail|tighten|hit|hits|hitting)\s+(?:a\s+|the\s+|our\s+|my\s+)?(?:stop|target)\b",
+        window,
+        re.IGNORECASE,
+    ):
+        return True
+    return False
+
+
+def _has_trading_stop_loss(text: str) -> bool:
+    if _STOP_LOSS_EXPLICIT_RE.search(text):
+        return True
+    for match in _STOP_LOSS_PROSE_NUM_RE.finditer(text):
+        if _prose_match_has_trading_context(text, match.start(), match.end(), match.group(0)):
+            return True
+    return False
+
+
 def _has_non_policy_take_profit(text: str) -> bool:
-    for match in _TAKE_PROFIT_RE.finditer(text):
+    for match in _TAKE_PROFIT_EXPLICIT_RE.finditer(text):
+        snippet = match.group(0).strip().lower()
+        if snippet.startswith("target"):
+            prefix = text[max(0, match.start() - 72):match.start()]
+            if _POLICY_TARGET_PREFIX_RE.search(prefix):
+                continue
+        return True
+    for match in _TAKE_PROFIT_PROSE_NUM_RE.finditer(text):
         snippet = match.group(0).strip().lower()
         if _CALENDAR_YEAR_TARGET_RE.fullmatch(snippet) or _CALENDAR_YEAR_BARE_TARGET_RE.fullmatch(snippet):
             continue
@@ -2583,7 +2736,8 @@ def _has_non_policy_take_profit(text: str) -> bool:
             prefix = text[max(0, match.start() - 72):match.start()]
             if _POLICY_TARGET_PREFIX_RE.search(prefix):
                 continue
-        return True
+        if _prose_match_has_trading_context(text, match.start(), match.end(), match.group(0)):
+            return True
     return False
 
 
@@ -2800,7 +2954,7 @@ def _scan_string_value(
             )
 
     # 2. Rule A3 — Exact stop-loss / take-profit / entry fill levels
-    if any(_STOP_LOSS_RE.search(s) for s in surfaces):
+    if any(_has_trading_stop_loss(s) for s in surfaces):
         findings.append(
             _finding(
                 code="RULE_A3_STOP_LOSS_LEVEL_LEAK",

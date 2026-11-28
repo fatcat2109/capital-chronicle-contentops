@@ -1890,3 +1890,58 @@ def test_c23a_r2_ops_l1_to_l4_fredgraph_yahoo_compact_keys_redaction_and_event_t
     assert missing_scan["failed_files"] == 1
     assert missing_scan["findings_count"] == 1
     assert missing_scan["failures"][0]["code"] == "DIRECTORY_MISSING"
+
+
+def test_c23a_r3_cc1057_m1_prose_context_guard_allows_economic_quantities_and_blocks_trading_levels():
+    """CC-1057 M1: ordinary economic quantities pass while trading/price/execution TP/SL prose stays blocked."""
+    ps = _publish_pause_state()
+
+    # Exact 3 CC-1057 acceptance sentences + unseen economic quantities & cross-clause controls.
+    allowed_economic_sentences = [
+        "The city will target 500 new homes per year",
+        "The manufacturer plans to target 500 new jobs",
+        "The new law will stop 300 factories from dumping waste",
+        "The agency aims to target 1,200 rural clinics across the region.",
+        "Regulators moved to stop 450 unlicensed vessels from entering port.",
+        "An executive order will stop 300 factories from exceeding the emissions limit.",
+        "The long-term plan aims to target 500 new homes to support local families.",
+        "Gold steadied as the city will target 500 new homes per year.",
+        "Bond markets were calm as the new law will stop 300 factories from dumping waste.",
+    ]
+    for sentence in allowed_economic_sentences:
+        p = clean_post_payload()
+        p["body"] = sentence
+        rec = fw.evaluate_payload(p, payload_kind="post", as_of_utc=AFTER_DEC15, gate_mode="publish", pause_state=ps)
+        assert rec["verdict"] == fw.VERDICT_ALLOW_FREE_PUBLISH, (sentence, rec["findings"])
+        assert rec["publish_allowed"] is True
+
+    # Paired real TP/SL & price/execution positive controls (incl. mixed economic + trading sentences).
+    blocked_trading_sentences = [
+        ("target 2,750 on gold", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK"),
+        ("stop at 1.0850", "RULE_A3_STOP_LOSS_LEVEL_LEAK"),
+        ("take profit 500 pips", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK"),
+        ("stop-loss at 300", "RULE_A3_STOP_LOSS_LEVEL_LEAK"),
+        ("Target 500 pips on EUR/USD.", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK"),
+        ("Stop 40 pips below entry.", "RULE_A3_STOP_LOSS_LEVEL_LEAK"),
+        ("Set stop 2,680 and target 2,750 on the long position.", "RULE_A3_STOP_LOSS_LEVEL_LEAK"),
+        ("Set stop 2,680 and target 2,750 on the long position.", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK"),
+        ("target: 2750", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK"),
+        ("stop: 2680", "RULE_A3_STOP_LOSS_LEVEL_LEAK"),
+        ("The city will target 500 new homes per year; target 2,750 on gold.", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK"),
+        ("The new law will stop 300 factories from dumping waste, with stop at 1.0850.", "RULE_A3_STOP_LOSS_LEVEL_LEAK"),
+    ]
+    for sentence, expected_code in blocked_trading_sentences:
+        p = clean_post_payload()
+        p["body"] = sentence
+        rec = fw.evaluate_payload(p, payload_kind="post", as_of_utc=AFTER_DEC15, gate_mode="publish", pause_state=ps)
+        assert rec["verdict"] == fw.VERDICT_BLOCKED, (sentence, rec)
+        assert rec["publish_allowed"] is False
+        assert any(f["code"] == expected_code for f in rec["findings"]), (sentence, rec["findings"])
+
+    # Structured execution fields remain unconditionally blocked regardless of prose context.
+    for key, val in (("stop_loss", 300), ("take_profit", 500), ("target_price", 2750), ("stopLoss", 1.085)):
+        p = clean_post_payload()
+        p[key] = val
+        rec = fw.evaluate_payload(p, payload_kind="post", as_of_utc=AFTER_DEC15, gate_mode="publish", pause_state=ps)
+        assert rec["verdict"] == fw.VERDICT_BLOCKED, key
+        assert any(f["code"] == "RULE_A3_FORBIDDEN_EXECUTION_KEY" for f in rec["findings"]), (key, rec["findings"])
