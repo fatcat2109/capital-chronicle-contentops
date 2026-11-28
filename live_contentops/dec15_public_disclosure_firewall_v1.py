@@ -1178,15 +1178,45 @@ _PROSE_PRICE_CURRENCY_RE = re.compile(
     r"[$€£¥]|\b(?:USD|EUR|GBP|JPY|CHF|CAD|AUD|NZD)\b",
     re.IGNORECASE,
 )
-_PROSE_DECIMAL_QUOTE_RE = re.compile(r"\b\d+(?:,\d{3})*\.\d{2,}\b")
+_PROSE_DECIMAL_QUOTE_RE = re.compile(r"\b\d+(?:,\d{3})*\.\d+\b")
+_PROSE_DECIMAL_NON_PRICE_UNIT_RE = re.compile(
+    r"^\s*(?:%|°[cf]?\b|(?:percent|pct|bps?|basis\s+points?|pp|percentage\s+points?|"
+    r"million|billion|trillion|thousand|mn|bn|tn|"
+    r"km|kilometers?|miles?|meters?|feet|inches?|"
+    r"tons?|tonnes?|kilograms?|kg|grams?|pounds?|lbs?|ounces?\s+of|"
+    r"liters?|gallons?|barrels?\s+of|acres?|hectares?|"
+    r"megawatts?|mw|gigawatts?|gw|kilowatts?|kw|kwh|mwh|gwh|"
+    r"degrees?|celsius|fahrenheit|"
+    r"days?|weeks?|months?|years?|hours?|minutes?|seconds?|"
+    r"homes?|houses?|jobs?|factories|vessels?|plants?|clinics?|schools?|vehicles?|cars?|ships?|"
+    r"customers?|clients?|users?|subscribers?|households?|families|residents?|people|persons?|"
+    r"firms?|companies|businesses|projects?|loans?|units?\s+of)\b)",
+    re.IGNORECASE,
+)
 _PROSE_TRADING_UNIT_SUFFIX_RE = re.compile(
     r"^\s*(?:(?i:pips?|pts?|points?|ticks?|handles?|atr|usd|eur|gbp|jpy|cents?|"
     r"per\s+(?:oz|ounce|barrel|bbl|share|contract|coin|btc|eth)|/\s*(?:oz|ounce|barrel|bbl|share))\b|R\b)"
 )
 _PROSE_NON_PRICE_COUNT_SUFFIX_RE = re.compile(
-    r"^\s*(?:(?!(?:gold|silver|crude|oil|wti|brent|fx|forex|spot|futures?|price|pips?|pts?|points?|"
-    r"ticks?|handles?|usd|eur|gbp|jpy|dollars?|cents?|target|stop|entry|exit|long|short)\b)"
-    r"[a-z]+(?:-[a-z]+)?\s+){0,2}"
+    r"^\s*(?:"
+    r"(?:days?|weeks?|months?|years?|hours?|minutes?|seconds?)\b"
+    r"|(?:(?!(?:"
+    r"this|that|these|those|next|last|past|prior|previous|current|every|each|"
+    r"the|a|an|some|any|all|both|either|neither|such|what|which|whose|"
+    r"within|by|for|over|under|in|into|onto|out|through|throughout|across|around|about|"
+    r"along|among|between|beyond|during|until|till|before|after|since|as|if|when|while|"
+    r"where|whereas|whereby|whether|though|although|unless|once|because|so|than|then|"
+    r"to|on|at|from|with|without|per|via|of|off|up|down|near|against|despite|barring|"
+    r"pending|following|ahead|behind|above|below|and|or|but|nor|yet|not|no|never|only|"
+    r"just|still|also|even|already|"
+    r"our|my|your|their|his|her|its|we|us|you|they|them|he|him|she|it|i|me|"
+    r"is|are|was|were|be|been|being|am|have|has|had|do|does|did|will|would|shall|should|"
+    r"can|could|may|might|must|"
+    r"one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|thirty|fifty|hundred|"
+    r"gold|silver|crude|oil|wti|brent|fx|forex|spot|futures?|price|pips?|pts?|points?|"
+    r"ticks?|handles?|usd|eur|gbp|jpy|dollars?|cents?|target|stop|entry|exit|long|short|"
+    r"cpi|nfp|fomc|ecb|fed|boj|boe|payroll|payrolls|gdp|pce|pmi|ism|ppi|opec|session|close|open"
+    r")\b)[a-z]+(?:-[a-z]+)?\s+){0,2}"
     r"(?:homes?|houses?|housing\s+units?|apartments?|dwellings?|jobs?|workers?|employees?|staff|"
     r"hires?|layoffs?|factories|factory|plants?|facilities|mills?|mines?|refineries|"
     r"schools?|hospitals?|clinics?|stores?|shops?|branches|offices?|warehouses?|"
@@ -1196,9 +1226,33 @@ _PROSE_NON_PRICE_COUNT_SUFFIX_RE = re.compile(
     r"megawatts?|gigawatts?|kilowatts?|turbines?|panels?|wells?|tonnes?|tons?|kilograms?|"
     r"pounds?|liters?|gallons?|pages?|bills?|laws?|rules?|regulations?|firms?|companies|"
     r"businesses|startups?|projects?|grants?|permits?|visas?|loans?|mortgages?|borrowers?|"
-    r"miles?|kilometers?|km|meters?|feet|days?|weeks?|months?|years?|hours?|minutes?|seconds?|"
+    r"miles?|kilometers?|km|meters?|feet|"
     r"sites?|cities|towns?|counties|districts?|states?|provinces?|countries|nations?|species|trees?|"
-    r"wetlands?|units?\s+of)\b",
+    r"wetlands?|units?\s+of)\b)",
+    re.IGNORECASE,
+)
+_PROSE_EXPLICIT_EXECUTION_CONTEXT_RE = re.compile(
+    r"\b(?:"
+    r"(?:set|place|move|raise|lower|trail|tighten|widen|adjust|keep|put|shift|hit|hits|hitting)"
+    r"\s+(?:a\s+|the\s+|our\s+|my\s+)?(?:stop|target)|"
+    r"(?:long|short)\s+(?:on\s+)?(?:gold|silver|oil|crude(?:\s+oil)?|wti|brent|btc(?:usd)?|bitcoin|"
+    r"eth(?:usd)?|spx|s&p(?:\s*500)?|nasdaq(?:\s*100)?|ndx|eur/?usd|usd/?jpy|gbp/?usd|usd/?chf|"
+    r"usd/?cad|aud/?usd|nzd/?usd|eur/?jpy|gbp/?jpy|eur|usd|gbp|jpy|fx|forex|xau(?:usd)?|xag(?:usd)?|"
+    r"us500|ustec|usoil|ukoil|dxy|stocks?|equities|bonds?|futures?|position|trade|setup|bias|exposure)|"
+    r"(?:go|going|went|stay|staying|remain|open|opened|enter|entered|entering|took|take|hold|holding)\s+(?:long|short)|"
+    r"(?:buy|sell)\s+(?:gold|silver|oil|crude(?:\s+oil)?|wti|brent|btc(?:usd)?|bitcoin|eth(?:usd)?|"
+    r"eur/?usd|usd/?jpy|gbp/?usd|xau(?:usd)?|spx|nasdaq|dxy|stocks?|equities|bonds?|futures?|"
+    r"zone|level|signal|setup|on\s+(?:a\s+|the\s+)?(?:pullback|dip|breakout|retest))|"
+    r"(?:bullish|bearish)\s+on\s+(?:gold|silver|oil|crude(?:\s+oil)?|wti|brent|btc(?:usd)?|bitcoin|"
+    r"eth(?:usd)?|eur/?usd|usd/?jpy|gbp/?usd|xau(?:usd)?|spx|nasdaq|dxy|fx|stocks?|equities|bonds?)|"
+    r"(?:trade|trading)\s+setup|(?:gold|silver|crude|oil|fx|eur/?usd|usd/?jpy|gbp/?usd|xau(?:usd)?|btc|spx|nasdaq)\s+setup|"
+    r"setup\s*:|"
+    r"entry\s+(?:at|near|around|fill|price|level|zone)|"
+    r"enter(?:ed|ing)?\s+(?:a\s+trade|the\s+trade|a\s+position|the\s+position|at\s+\d)|"
+    r"exit(?:s|ed|ing)?\s+(?:long|short|trade|position|at\s+\d)|"
+    r"book(?:s|ed|ing)?\s+profit|invalidation|stop[-\s]?loss(?:es)?|take[-\s]?profits?|"
+    r"sl\b|tp\d*\b|risk\s*(?:per\s+trade|to\s+reward)|r\s*[:/]\s*r"
+    r")\b",
     re.IGNORECASE,
 )
 _PROSE_TRADING_CONTEXT_RE = re.compile(
@@ -2685,28 +2739,98 @@ def _prose_clause_bounds(text: str, start: int, end: int) -> tuple[int, int]:
     return max(clause_start, start - 64), min(clause_end, end + 64)
 
 
-def _prose_match_has_trading_context(text: str, start: int, end: int, snippet: str) -> bool:
-    """Require price, trading-unit, or clause-local trading/market context for bare prose stop/target numbers."""
+def _prose_paragraph_bounds(text: str, start: int, end: int) -> tuple[int, int]:
+    """Return same-paragraph bounds around [start, end) for adjacent-sentence & bare SL/TP pair checks."""
+    para_start = 0
+    dbl_prev = text.rfind("\n\n", 0, start)
+    if dbl_prev != -1:
+        para_start = dbl_prev + 2
+    para_end = len(text)
+    dbl_next = text.find("\n\n", end)
+    if dbl_next != -1:
+        para_end = dbl_next
+    return max(para_start, start - 160), min(para_end, end + 160)
+
+
+def _has_clean_paired_level(text: str, para_start: int, para_end: int, *, match_kind: str) -> bool:
+    """Detect co-occurring bare stop + target numeric levels in the same paragraph window."""
+    para_window = text[para_start:para_end]
+    if match_kind == "stop":
+        for m in _TAKE_PROFIT_EXPLICIT_RE.finditer(para_window):
+            snip = m.group(0).strip().lower()
+            if snip.startswith("target"):
+                abs_start = para_start + m.start()
+                if _POLICY_TARGET_PREFIX_RE.search(text[max(0, abs_start - 72):abs_start]):
+                    continue
+            return True
+        for m in _TAKE_PROFIT_PROSE_NUM_RE.finditer(para_window):
+            snip = m.group(0).strip().lower()
+            if _CALENDAR_YEAR_TARGET_RE.fullmatch(snip) or _CALENDAR_YEAR_BARE_TARGET_RE.fullmatch(snip):
+                continue
+            abs_start = para_start + m.start()
+            abs_end = para_start + m.end()
+            if snip.startswith("target") and _POLICY_TARGET_PREFIX_RE.search(text[max(0, abs_start - 72):abs_start]):
+                continue
+            if snip[-1].isdigit() and _PROSE_NON_PRICE_COUNT_SUFFIX_RE.match(text[abs_end:para_end]):
+                continue
+            return True
+        return False
+
+    if match_kind == "target":
+        if _STOP_LOSS_EXPLICIT_RE.search(para_window):
+            return True
+        for m in _STOP_LOSS_PROSE_NUM_RE.finditer(para_window):
+            snip = m.group(0).strip().lower()
+            abs_end = para_start + m.end()
+            if snip[-1].isdigit() and _PROSE_NON_PRICE_COUNT_SUFFIX_RE.match(text[abs_end:para_end]):
+                continue
+            return True
+    return False
+
+
+def _prose_match_has_trading_context(
+    text: str,
+    start: int,
+    end: int,
+    snippet: str,
+    *,
+    match_kind: str = "",
+) -> bool:
+    """Require price, trading-unit, or local trading/execution context for bare prose stop/target numbers."""
     win_start, win_end = _prose_clause_bounds(text, start, end)
     after = text[end:win_end]
-    has_currency = bool(_PROSE_PRICE_CURRENCY_RE.search(snippet))
-    has_trading_unit = bool(_PROSE_TRADING_UNIT_SUFFIX_RE.match(after))
-    if not has_currency and not has_trading_unit and _PROSE_NON_PRICE_COUNT_SUFFIX_RE.match(after):
+    stripped_snippet = snippet.strip()
+    ends_with_digit = bool(stripped_snippet) and stripped_snippet[-1].isdigit()
+
+    # 1. Explicit currency, trading units, or decimal price quotes (including 1-decimal quotes
+    #    like 2750.5 / 154.5 when not immediately followed by a non-price/metric unit).
+    if _PROSE_PRICE_CURRENCY_RE.search(snippet) or _PROSE_TRADING_UNIT_SUFFIX_RE.match(after):
+        return True
+    if _PROSE_DECIMAL_QUOTE_RE.search(snippet) and not (
+        ends_with_digit and _PROSE_DECIMAL_NON_PRICE_UNIT_RE.match(after)
+    ):
+        return True
+
+    # 2. Clause-local explicit execution / trade-direction context (never suppressed by count tails).
+    window = text[win_start:win_end]
+    if _PROSE_EXPLICIT_EXECUTION_CONTEXT_RE.search(window):
+        return True
+
+    # 3. Genuine counted non-price entity suffix (only when the number directly precedes the suffix).
+    if ends_with_digit and _PROSE_NON_PRICE_COUNT_SUFFIX_RE.match(after):
         return False
-    if has_currency or has_trading_unit:
-        return True
-    if _PROSE_DECIMAL_QUOTE_RE.search(snippet):
-        return True
+
+    # 4. Clause-local broader market/trading context.
     before_and_after = f"{text[win_start:start]} {after}"
     if _PROSE_TRADING_CONTEXT_RE.search(before_and_after):
         return True
-    # Also detect verbs like 'set stop 3950' or 'move stop to 3950' spanning across the match boundary.
-    window = text[win_start:win_end]
-    if re.search(
-        r"\b(?:set|place|move|raise|lower|trail|tighten|hit|hits|hitting)\s+(?:a\s+|the\s+|our\s+|my\s+)?(?:stop|target)\b",
-        window,
-        re.IGNORECASE,
-    ):
+
+    # 5. Same-paragraph adjacent-sentence explicit execution context or co-occurring bare SL/TP pair.
+    para_start, para_end = _prose_paragraph_bounds(text, start, end)
+    para_window = text[para_start:para_end]
+    if _PROSE_EXPLICIT_EXECUTION_CONTEXT_RE.search(para_window):
+        return True
+    if match_kind and _has_clean_paired_level(text, para_start, para_end, match_kind=match_kind):
         return True
     return False
 
@@ -2715,7 +2839,9 @@ def _has_trading_stop_loss(text: str) -> bool:
     if _STOP_LOSS_EXPLICIT_RE.search(text):
         return True
     for match in _STOP_LOSS_PROSE_NUM_RE.finditer(text):
-        if _prose_match_has_trading_context(text, match.start(), match.end(), match.group(0)):
+        if _prose_match_has_trading_context(
+            text, match.start(), match.end(), match.group(0), match_kind="stop"
+        ):
             return True
     return False
 
@@ -2736,7 +2862,9 @@ def _has_non_policy_take_profit(text: str) -> bool:
             prefix = text[max(0, match.start() - 72):match.start()]
             if _POLICY_TARGET_PREFIX_RE.search(prefix):
                 continue
-        if _prose_match_has_trading_context(text, match.start(), match.end(), match.group(0)):
+        if _prose_match_has_trading_context(
+            text, match.start(), match.end(), match.group(0), match_kind="target"
+        ):
             return True
     return False
 

@@ -1945,3 +1945,93 @@ def test_c23a_r3_cc1057_m1_prose_context_guard_allows_economic_quantities_and_bl
         rec = fw.evaluate_payload(p, payload_kind="post", as_of_utc=AFTER_DEC15, gate_mode="publish", pause_state=ps)
         assert rec["verdict"] == fw.VERDICT_BLOCKED, key
         assert any(f["code"] == "RULE_A3_FORBIDDEN_EXECUTION_KEY" for f in rec["findings"]), (key, rec["findings"])
+
+
+def test_c23a_r4_g114_m1_l1_temporal_clause_1decimal_and_bare_pairs_blocked_while_cc1057_controls_pass():
+    """Express Gate-1 #114 C23ar3-M1 & C23ar3-L1: block temporal/clause trading signals, 1-decimal quotes, and bare SL/TP pairs."""
+    ps = _publish_pause_state()
+
+    # All 15 C23ar3-M1 temporal-horizon & clause-local trading signals (+ integer variants) must BLOCK.
+    m1_cases: list[tuple[str, tuple[str, ...]]] = [
+        ("We are long gold with target 2750 this week.", ("RULE_A3_TAKE_PROFIT_LEVEL_LEAK",)),
+        ("We are long gold with target 2750.50 this week.", ("RULE_A3_TAKE_PROFIT_LEVEL_LEAK",)),
+        (
+            "We entered long on gold; stop at 2680 within hours and target 2750 next week.",
+            ("RULE_A3_STOP_LOSS_LEVEL_LEAK", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK"),
+        ),
+        (
+            "Buy gold on a pullback, stop at 2650.25 within days and target 2780.50 next month.",
+            ("RULE_A3_STOP_LOSS_LEVEL_LEAK", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK"),
+        ),
+        (
+            "Set stop at 2680.50 within hours and move target to 2750.25 next week.",
+            ("RULE_A3_STOP_LOSS_LEVEL_LEAK", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK"),
+        ),
+        ("We are bullish on gold, target 2750.50 by month-end.", ("RULE_A3_TAKE_PROFIT_LEVEL_LEAK",)),
+        ("We are bullish on gold, target 2750 by month-end.", ("RULE_A3_TAKE_PROFIT_LEVEL_LEAK",)),
+        (
+            "Long crude oil, stop at 68.40 for days and target 74.20 over weeks.",
+            ("RULE_A3_STOP_LOSS_LEVEL_LEAK", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK"),
+        ),
+        (
+            "Long EUR/USD, stop at 1.0750 for two weeks, target 1.1050 next month.",
+            ("RULE_A3_STOP_LOSS_LEVEL_LEAK", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK"),
+        ),
+        ("Gold trade setup: target 2750 in three days.", ("RULE_A3_TAKE_PROFIT_LEVEL_LEAK",)),
+        ("Long gold, stop at 2680.50 in two hours.", ("RULE_A3_STOP_LOSS_LEVEL_LEAK",)),
+        ("Long gold with a 2750 target this week.", ("RULE_A3_TAKE_PROFIT_LEVEL_LEAK",)),
+        ("Long gold, target 2750.50 as firms cover shorts.", ("RULE_A3_TAKE_PROFIT_LEVEL_LEAK",)),
+        ("Long gold, target 2750 as firms cover shorts.", ("RULE_A3_TAKE_PROFIT_LEVEL_LEAK",)),
+        ("Long crude, target 74.50 as refineries resume operations.", ("RULE_A3_TAKE_PROFIT_LEVEL_LEAK",)),
+        ("Long gold, target 2750.50 for our subscribers.", ("RULE_A3_TAKE_PROFIT_LEVEL_LEAK",)),
+        ("Long gold, target 2750 for our subscribers.", ("RULE_A3_TAKE_PROFIT_LEVEL_LEAK",)),
+        (
+            "Gold setup: stop at 2680.50 before CPI week, target 2780.25 after payroll days.",
+            ("RULE_A3_STOP_LOSS_LEVEL_LEAK", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK"),
+        ),
+        (
+            "Gold setup: stop at 2680 before CPI week, target 2780 after payroll days.",
+            ("RULE_A3_STOP_LOSS_LEVEL_LEAK", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK"),
+        ),
+    ]
+
+    # C23ar3-L1: 1-decimal quotes, compact bare SL/TP pairs, and adjacent-sentence execution context.
+    l1_cases: list[tuple[str, tuple[str, ...]]] = [
+        ("target 2750.5", ("RULE_A3_TAKE_PROFIT_LEVEL_LEAK",)),
+        ("stop at 154.5", ("RULE_A3_STOP_LOSS_LEVEL_LEAK",)),
+        ("Long gold, target 2750.5 this week.", ("RULE_A3_TAKE_PROFIT_LEVEL_LEAK",)),
+        ("Stop at 2680, target 2750.", ("RULE_A3_STOP_LOSS_LEVEL_LEAK", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK")),
+        ("Stop 2680 / target 2750.", ("RULE_A3_STOP_LOSS_LEVEL_LEAK", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK")),
+        ("Stop 2680; target 2750.", ("RULE_A3_STOP_LOSS_LEVEL_LEAK", "RULE_A3_TAKE_PROFIT_LEVEL_LEAK")),
+        ("We are long gold into the New York session. Stop at 2680.", ("RULE_A3_STOP_LOSS_LEVEL_LEAK",)),
+    ]
+
+    for sentence, expected_codes in m1_cases + l1_cases:
+        p = clean_post_payload()
+        p["body"] = sentence
+        rec = fw.evaluate_payload(p, payload_kind="post", as_of_utc=AFTER_DEC15, gate_mode="publish", pause_state=ps)
+        assert rec["verdict"] == fw.VERDICT_BLOCKED, (sentence, rec)
+        assert rec["publish_allowed"] is False, sentence
+        got_codes = {f["code"] for f in rec["findings"]}
+        for code in expected_codes:
+            assert code in got_codes, (sentence, code, rec["findings"])
+
+    # All CC-1057 economic prose controls + decimal metric/non-price units remain ALLOW_FREE_PUBLISH.
+    allowed_controls = [
+        "The city will target 500 new homes per year.",
+        "The manufacturer plans to target 500 new jobs.",
+        "The new law will stop 300 factories from dumping waste.",
+        "Gold steadied as the city will target 500 new homes per year.",
+        "Gold edged higher as regulators may stop 300 unlicensed factories.",
+        "The city will target 500 new homes and stop 300 factories from dumping waste.",
+        "The utility will target 3.5 megawatts of solar capacity.",
+        "Climate policy aims to target 1.5 degrees of warming.",
+        "Inspectors moved to stop 2.5 tons of chemical runoff.",
+    ]
+    for sentence in allowed_controls:
+        p = clean_post_payload()
+        p["body"] = sentence
+        rec = fw.evaluate_payload(p, payload_kind="post", as_of_utc=AFTER_DEC15, gate_mode="publish", pause_state=ps)
+        assert rec["verdict"] == fw.VERDICT_ALLOW_FREE_PUBLISH, (sentence, rec["findings"])
+        assert rec["publish_allowed"] is True, sentence
+        assert rec["findings"] == [], (sentence, rec["findings"])
