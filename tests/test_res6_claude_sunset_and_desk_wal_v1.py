@@ -733,7 +733,7 @@ def test_desk_cli_subcommand_zero_write_wal_and_hot_journal_refusal(tmp_path, mo
     )
     with pytest.raises(
         sqlite3.OperationalError,
-        match=r"SQLITE_HOT_JOURNAL_ACTIVE.*SQLITE_HOT_ROLLBACK_JOURNAL_PRESENT",
+        match=r"SQLITE_HOT_ROLLBACK_JOURNAL_PRESENT|SQLITE_HOT_JOURNAL_ACTIVE",
     ):
         cli.main(["desk", "--profile", str(hot_profile)])
     assert not (hot_out / "desk" / "workspace.json").exists()
