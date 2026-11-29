@@ -685,3 +685,112 @@ def test_r4a_6_audience_median_withheld_for_fewer_than_five_posts():
     assert audience["platforms_with_views"] == ["telegram"]
     assert audience["pill"]["label"] == "7d Views · 1 Platform"
     assert "251" not in json.dumps(audience)
+
+
+# ---------------------------------------------------------------------------
+# Follow-up b (Codex pre-review of 7dfd83da, 30 Nov 2026)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad", ["Gold rallies to 2,050 before the meeting.", "Gold falls to 1,985.5 on the data."])
+def test_b1_a_separated_or_decimal_number_is_never_a_year(bad):
+    assert attention.price_destination(bad)
+    with pytest.raises(ValueError, match="ATTENTION_MAP_PRICE_DESTINATION_FORBIDDEN"):
+        attention.validate_attention_map_copy(bad, require_notice=False)
+
+
+@pytest.mark.parametrize("good", ["Rate cuts are priced by 2027.", "The easing cycle runs into 2027."])
+def test_b1_a_real_year_still_passes(good):
+    assert attention.price_destination(good) is None
+    assert attention.validate_attention_map_copy(good, require_notice=False)["status"] == "PASS"
+
+
+def test_b2_every_public_path_refuses_a_missing_clock(tmp_path, pack):
+    raw = _live_map(T0)
+    public = attention.project_public_register(sample_register(THU_3_DEC), as_of_utc=THU_3_DEC)
+    with pytest.raises(ValueError, match="ATTENTION_MAP_CLOCK_REQUIRED"):
+        attention.require_fresh_register(public, as_of_utc=None)
+    with pytest.raises(ValueError, match="ATTENTION_MAP_REGISTER_CLOCK_REQUIRED"):
+        attention.require_fresh_register({**public, "as_of_utc": None}, as_of_utc=THU_3_DEC)
+    with pytest.raises(ValueError, match="ATTENTION_MAP_CLOCK_REQUIRED"):
+        attention.render_weekly_section(public)
+    with pytest.raises(ValueError, match="MARKET_FORCES_LIVE_MAP_CLOCK_REQUIRED"):
+        hi.project_live_attention_map(raw, as_of_utc=None)
+    with pytest.raises(ValueError, match="MARKET_FORCES_LIVE_MAP_CLOCK_REQUIRED"):
+        hi.load_live_attention_map(raw, as_of_utc=None)
+    with pytest.raises(ValueError, match="MARKET_FORCES_PULSE_CLOCK_REQUIRED"):
+        hi.render_session_sync_pulse(raw, session=hi.SESSION_PRE_US)
+    pulse = hi.render_session_sync_pulse(raw, session=hi.SESSION_PRE_US, as_of_utc=T0)
+    with pytest.raises(ValueError, match="SESSION_SYNC_PULSE_CLOCK_REQUIRED"):
+        hi.validate_session_sync_pulse({**pulse, "as_of_utc": None}, register_or_public=raw)
+
+    # In the wraps: no source_pack_as_of_utc leaves the part out with its cause; the wrap stands.
+    weekly = _weekly_pack(pack, sample_register(SUN_6_DEC))
+    weekly.pop("source_pack_as_of_utc")
+    article, _ = wrap_editorial.article_for(weekly, wrap_editorial.draft(weekly, tmp_path / "w", call=select_first))
+    assert "The week ahead: what the market is watching" not in article["substack_body_markdown"]
+    assert {"part": "weekly_section", "cause": "ATTENTION_MAP_SOURCE_PACK_CLOCK_REQUIRED"} in _gaps(article)
+    daily = deepcopy(pack)
+    daily.pop("source_pack_as_of_utc", None)
+    daily["session_sync_pulse"] = {"register": raw, "session": hi.SESSION_PRE_US}
+    daily["attention_map_updates"] = [{"theme_name": "Fed and Bank of Japan rate gap",
+                                       "summary": "Refreshed causal chains after Wednesday US close",
+                                       "canonical_url": "https://capitalchronicle.substack.com/p/fed-boj-usdjpy-dec-3"}]
+    daily["attention_map_updates_register"] = sample_register(THU_3_DEC)
+    article, _ = wrap_editorial.article_for(daily, wrap_editorial.draft(daily, tmp_path / "d", call=select_first))
+    assert "Session-sync market forces" not in article["substack_body_markdown"]
+    assert "## Theme updates" not in article["substack_body_markdown"]
+    causes = {(g["part"], g["cause"]) for g in _gaps(article)}
+    assert ("session_sync_pulse", "MARKET_FORCES_PULSE_CLOCK_REQUIRED") in causes
+    assert ("daily_theme_updates", "ATTENTION_MAP_SOURCE_PACK_CLOCK_REQUIRED") in causes
+
+
+def test_b3_earliest_future_dated_point_beats_an_undated_condition_listed_first():
+    theme = {"decision_points": [
+        {"id": "watch", "title": "Intervention watch", "dated": False, "at_utc": None, "scheduled_date": None,
+         "watch_condition": "Ministry of Finance confirms intervention"},
+        {"id": "boj", "title": "Bank of Japan statement", "dated": True, "at_utc": "2026-12-18T03:00:00+00:00"},
+        {"id": "fomc", "title": "FOMC decision", "dated": True, "at_utc": "2026-12-09T19:00:00+00:00"},
+        {"id": "cpi", "title": "US CPI", "dated": True, "scheduled_date": "2026-12-10", "at_utc": None},
+        {"id": "past", "title": "US payrolls", "dated": True, "at_utc": "2026-12-04T13:30:00+00:00"},
+    ]}
+    assert attention.next_decision_point(theme, SUN_6_DEC)["id"] == "fomc"
+    assert attention.next_decision_point(theme, "2026-12-09T20:00:00+00:00")["id"] == "cpi"
+    assert attention.next_decision_point(theme, "2026-12-19T00:00:00+00:00")["id"] == "watch"
+    assert attention.next_decision_point({"decision_points": []}, SUN_6_DEC) is None
+
+    # An already-projected register with the undated condition first still names the dated event.
+    raw = sample_register(THU_3_DEC)
+    raw["themes"][0]["decision_points"].append(
+        {"id": "dp-watch", "title": "Intervention watch", "watch_condition": "Ministry of Finance confirms intervention"})
+    public = attention.project_public_register(raw, as_of_utc=THU_3_DEC)
+    public["themes"][0]["decision_points"].reverse()
+    assert public["themes"][0]["decision_points"][0]["id"] == "dp-watch"
+    block = attention.render_weekly_section(public, as_of_utc=SUN_6_DEC)["markdown"].split("###")[1]
+    assert "Next decision point: Wed 9 Dec, 2:00 PM ET — FOMC policy decision." in block
+
+
+def test_b_no_public_payload_carries_private_register_fields(tmp_path, pack):
+    """The reviewer's question: the article record, run context and native payloads hold display fields only."""
+    raw = _live_map(SUN_6_DEC)
+    raw["themes"][0]["branch_flipped"] = True
+    raw["themes"][0]["branch_flip_at_utc"] = "2026-12-05T14:00:00Z"
+    weekly = _weekly_pack(pack, raw)
+    folder = tmp_path / "wrap"
+    store = ContentOpsDurableStore(tmp_path / "store.sqlite3")
+    wrap_job.stage(store, weekly, wrap_editorial.draft(weekly, folder, call=select_first), folder,
+                   media=lambda pack, article, markets, folder: (article, []))
+    private_keys = ("prepared_responses", "surprise_map", "x_list_posts", "wire_headlines", "open_positions",
+                    "priced_in_gap", "linked_odds_markets", "public_boundary_notice", "live_state", "_private_texts",
+                    "market_implied", "cc_probability_pct", "branch_id", "active_branch_id", "branch_flip_marker",
+                    "branch_flipped", "dropped_themes", "projection_notes", wrap_editorial.ATTENTION_INTERNAL_KEY)
+    private_values = ("279805139", "Kalshi private market title", X_LIST_CANARY, "INTERNAL_NUMBERS_ONLY",
+                      "Private Bloomberg wire copy", "fed-boj-usdjpy_base", "2026-12-05T14:00:00")
+    manifest = json.loads((folder / "article_manifest_v1.json").read_text(encoding="utf-8"))
+    assert manifest["substack_body_markdown"].startswith("## The week ahead: what the market is watching")
+    assert manifest["attention_map_register"]["themes"] and manifest["attention_map_social_theme_ids"]
+    for name in ("article_manifest_v1.json", "run_context_v1.json", "native_derivative_previews_v1.json"):
+        text = (folder / name).read_text(encoding="utf-8")
+        for needle in private_keys + private_values:
+            assert needle not in text, (name, needle)
+    internal = json.loads((folder / wrap_editorial.ATTENTION_INTERNAL_FILE).read_text(encoding="utf-8"))
+    assert X_LIST_CANARY in internal["private_texts"] and "projection_notes" in internal

@@ -239,7 +239,11 @@ ATTENTION_INTERNAL_FILE = "attention_map_internal_v1.json"
 
 
 def _attention_clock(pack):
-    return pack.get("source_pack_as_of_utc") or pack["slot"]["start_utc"]
+    """Follow-up b: the attention map is checked against the source pack's own clock, never a stand-in."""
+    clock = pack.get("source_pack_as_of_utc")
+    if not clock:
+        raise ValueError("ATTENTION_MAP_SOURCE_PACK_CLOCK_REQUIRED")
+    return clock
 
 
 def _attention_register(raw_register, *, clock, max_age_minutes):
@@ -301,14 +305,13 @@ def _session_pulse(pack, attention_register, *, weekly):
     # R4A #3: the Sunday wrap names no session and falls in no window, so it carries no pulse
     # (it never borrows the "Pre-US Cash Open" heading).
     default_session = pulse_spec.get("session") or (high_interval.SESSION_PRE_US if not weekly else None)
+    clock = pulse_spec.get("as_of_utc") or pack.get("source_pack_as_of_utc")
+    if not clock:
+        raise ValueError("MARKET_FORCES_PULSE_CLOCK_REQUIRED")  # follow-up b: never skip the age check
     return high_interval.render_session_sync_pulse(
         pulse_spec["register"],
         session=default_session,
-        as_of_utc=(
-            pulse_spec.get("as_of_utc")
-            or pack.get("source_pack_as_of_utc")
-            or pack.get("data_cutoff_utc")
-        ),
+        as_of_utc=clock,
         recent_flashes=pulse_spec.get("recent_flashes"),
         page_links=pulse_spec.get("page_links"),
         max_themes=pulse_spec.get("max_themes", 3),
@@ -368,6 +371,7 @@ def article_for(pack, manuscript):
             attention_internal["gaps"].extend(
                 [{"part": "projection", **row} for row in attention_register.get("dropped_themes") or []]
                 + list(attention_section.get("dropped_themes") or []))
+            attention_internal["projection_notes"] = list(attention_register.get("projection_notes") or [])
             body.append(attention_section["markdown"])
     scenario = pack["plans"].get("scenario")
     case_headings = []

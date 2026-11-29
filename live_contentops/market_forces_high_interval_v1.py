@@ -789,12 +789,14 @@ def project_live_attention_map(
     """
     normalized = normalize_live_map_envelope(raw_map)
     map_as_of = attention.utc(normalized["as_of_utc"])
-    if as_of_utc is not None:
-        now = attention.utc(as_of_utc)
-        if map_as_of > now:
-            raise ValueError("MARKET_FORCES_LIVE_MAP_AFTER_CUTOFF")
-        if max_age_minutes is not None and (now - map_as_of) > timedelta(minutes=max_age_minutes):
-            raise ValueError("MARKET_FORCES_LIVE_MAP_STALE")
+    # Follow-up b: without the caller's clock there is no cutoff or age check, so it is refused.
+    if as_of_utc is None:
+        raise ValueError("MARKET_FORCES_LIVE_MAP_CLOCK_REQUIRED")
+    now = attention.utc(as_of_utc)
+    if map_as_of > now:
+        raise ValueError("MARKET_FORCES_LIVE_MAP_AFTER_CUTOFF")
+    if max_age_minutes is not None and (now - map_as_of) > timedelta(minutes=max_age_minutes):
+        raise ValueError("MARKET_FORCES_LIVE_MAP_STALE")
 
     public_reg = attention.project_public_register(normalized, as_of_utc=as_of_utc)
     raw_private = attention._extract_private_texts(raw_map)
@@ -1897,16 +1899,17 @@ def render_session_sync_pulse(
     Safe to embed directly into `market_wrap_editorial_v1.article_for()` (require_notice=False
     since the wrap prints both Decision 40 notices once at the end).
     """
+    if as_of_utc is None:
+        raise ValueError("MARKET_FORCES_PULSE_CLOCK_REQUIRED")  # follow-up b
     if register_or_public.get("schema_version") == attention.SCHEMA_VERSION:
         public_reg = register_or_public
-        if as_of_utc is not None:
-            attention.require_fresh_register(public_reg, as_of_utc=as_of_utc, max_age_minutes=max_age_minutes)
+        attention.require_fresh_register(public_reg, as_of_utc=as_of_utc, max_age_minutes=max_age_minutes)
     else:
         projected = project_live_attention_map(register_or_public, as_of_utc=as_of_utc,
                                                max_age_minutes=max_age_minutes)
         public_reg = projected["public_register"]
 
-    stamp = attention.utc(as_of_utc or public_reg["as_of_utc"])
+    stamp = attention.utc(as_of_utc)
     resolved_session = session or session_sync_window_at(stamp)
     if resolved_session is None:
         raise ValueError("MARKET_FORCES_SESSION_WINDOW_NONE")
@@ -2024,11 +2027,12 @@ def validate_session_sync_pulse(
         raise ValueError("SESSION_SYNC_PULSE_SCHEMA_INVALID")
     if not isinstance(register_or_public, Mapping):
         raise ValueError("SESSION_SYNC_PULSE_REGISTER_REQUIRED")
+    if not pulse.get("as_of_utc"):
+        raise ValueError("SESSION_SYNC_PULSE_CLOCK_REQUIRED")  # follow-up b
     if register_or_public.get("schema_version") == attention.SCHEMA_VERSION:
         public_reg = register_or_public
-        if pulse.get("as_of_utc"):
-            attention.require_fresh_register(public_reg, as_of_utc=pulse["as_of_utc"],
-                                             max_age_minutes=max_age_minutes)
+        attention.require_fresh_register(public_reg, as_of_utc=pulse["as_of_utc"],
+                                         max_age_minutes=max_age_minutes)
     else:
         projected = project_live_attention_map(
             register_or_public,
