@@ -25,6 +25,11 @@ BANGKOK = timezone(timedelta(hours=7))
 # 14:00Z (21:00 GMT+7). Bounding the effective cutoff to min(now_utc, 12:00Z + 2h)
 # includes already-confirmed pieces on that day while staying on the same ET date.
 POST_CUTOFF_MACRO_GRACE = timedelta(hours=2)
+# R1 P1-1 (Ops Product, 30 Nov 2026): a feed or live-canonical piece published more than
+# 48 hours before the scheduled cutoff is never emailed. Without this cap the first digest
+# after the 23 Nov - 14 Dec pause would email the 21 and 22 Nov articles. Held titles of a
+# refused digest (CC-548) keep their own window.
+FEED_LOOKBACK_CAP = timedelta(hours=48)
 
 
 def delivery_policy(mode):
@@ -269,18 +274,19 @@ def prepare_daily_digest(store, feed_path, *, now=None, defer_until_utc=None):
             start = utc(prior[0]["plan"]["publication_window"]["start_utc"])
         used_ids = {a["content_id"] for p in published for a in p["articles"]}
         used_urls = {a["url"] for p in published for a in p["articles"]}
-        candidates = list(refused_articles)
+        recent_start = max(start, scheduled_cutoff - FEED_LOOKBACK_CAP)
+        candidates = [(row, start) for row in refused_articles]
         feed_rows = read_records(feed_path) if feed_path and Path(feed_path).is_file() else []
         for row in feed_rows:
             if utc(row["recorded_at_utc"]) <= now_utc:
-                candidates.append({"content_id": row["content_id"], "title": row["title"],
+                candidates.append(({"content_id": row["content_id"], "title": row["title"],
                     "standfirst": row["standfirst"], "published_at_utc": row["published_at_utc"],
-                    "url": next(o["url"] for o in row["outlets"] if o["name"] == "substack")})
+                    "url": next(o["url"] for o in row["outlets"] if o["name"] == "substack")}, recent_start))
         # A live Substack article the feed lacks is still the day's piece.
-        candidates.extend(live_canonicals(store))
+        candidates.extend((row, recent_start) for row in live_canonicals(store))
         articles = []
-        for row in sorted(candidates, key=lambda r: (utc(_utc_text(r["published_at_utc"])), r["content_id"])):
-            if (start < utc(_utc_text(row["published_at_utc"])) <= end
+        for row, floor in sorted(candidates, key=lambda c: (utc(_utc_text(c[0]["published_at_utc"])), c[0]["content_id"])):
+            if (floor < utc(_utc_text(row["published_at_utc"])) <= end
                     and row["content_id"] not in used_ids and row["url"] not in used_urls):
                 articles.append({"content_id": row["content_id"], "title": row["title"],
                     "standfirst": row.get("standfirst") or "",

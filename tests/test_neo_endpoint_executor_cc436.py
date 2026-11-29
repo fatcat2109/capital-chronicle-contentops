@@ -486,6 +486,7 @@ from live_contentops import publication_image_contract_v1
 llm_operator_control_v1.assert_llm_operator_execution_enabled=lambda:None
 publication_image_contract_v1.validate_write=lambda *a:None
 neo_destination_handoff_v1.SUSPENDED_ROUTES_FILE=Path(sys.argv[1]).parent/'fixture-suspended-routes-absent.json'
+neo_destination_handoff_v1.NEO_WRITE_PROHIBITED={}  # as tests/conftest.py: the X Neo-write bar lifted
 s=ContentOpsDurableStore(Path(sys.argv[1]),auto_migrate=False)
 class ImageHttp:
  def get(self,url,**kwargs):

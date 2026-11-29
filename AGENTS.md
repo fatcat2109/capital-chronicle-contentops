@@ -6,10 +6,13 @@ This supersedes the earlier Antigravity drafting/variant lines in CC-466 and CC-
 (Decision 114) and the CC-300/CC-283 Claude session routes. Since 24 November 2026
 (CC-801 / Decision 168), `agy` CLI invocations are hard-blocked (`AGY_TERMS_BLOCK`);
 Codex `gpt-6.2-sol` owns all light editorial, variant, alt-text and claim passes.
-From `2026-12-03T17:00:00Z` (Fri 04 Dec 2026 00:00 GMT+7, CC-855 / Decision 184),
-Claude Code and Claude Desktop routes are permanently retired: the 19:00 GMT+7 daily
-digest runs deterministically via `scripts/run_daily_digest_1900.py --driver python-neo`,
-new `--editorial-agent claude` bindings are refused (`CLAUDE_EDITORIAL_AGENT_RETIRED_CC855`),
+From the Claude cut-off (CC-855 / Decision 184), Claude Code and Claude Desktop routes
+are retired. The cut-off is one setting, `native_desktop_editorial_v1.claude_sunset_utc()`,
+read from the optional runtime file `Runtime\ContentOps\control\claude_sunset.json`
+(`{"sunset_at_utc": "<ISO time>"}`, or `null` for no cut-off); without a readable file it is
+`2026-12-03T17:00:00Z` (Fri 04 Dec 2026 00:00 GMT+7). Code never hard-codes the date.
+The 19:00 GMT+7 daily digest runs deterministically via `scripts/run_daily_digest_1900.py --driver python-neo`;
+after the cut-off, new `--editorial-agent claude` bindings are refused (`CLAUDE_EDITORIAL_AGENT_RETIRED_CC855`),
 and dormant V6 Anthropic provider calls fail closed (`ANTHROPIC_PROVIDER_RETIRED_CC855`).
 Historical `CLAUDE_CODE_SESSION` records, `agy_*` schemas/metrics, public AI-model leak
 scrubbers, and Antigravity Chrome profile guards remain intact.
@@ -96,7 +99,19 @@ record its exact wording, and add only that route to
 `Runtime/ContentOps/control/suspended_routes.json`. Never click through or set
 the global KILL_SWITCH for a destination restriction.
 
-## X posts again as before — 10 November 2026 (Jim's decision 112)
+## X is posted by hand — 23 November 2026 (Jim; Neo writes barred in code 30 November, R1 P2-3)
+
+Since Jim's 23 Nov pause, Jim posts X by hand (`JIM_POSTS_BY_HAND_20261123` in the routes
+file). X's rules ban automating actions on its website, and one hand edit or mis-merged
+restore of the routes file would have made Neo post on X again, so a Neo post or edit on X
+is refused in code (`NEO_WRITE_PROHIBITED`, with the routes file's own cause `JIM_POSTS_BY_HAND_20261123`):
+a fresh X copy is one local definite no-write before any browser request. X is not a barred
+browser destination: it stays in the required set, X's official API (mention replies) is
+untouched, and a possibly-sent X copy keeps its readback. This supersedes the automated
+posting part of the decision-112 section below. Replies stay parked; X drafts still go to Jim
+alone. The X list feed (CC-258) keeps running.
+
+## X posts again as before — 10 November 2026 (Jim's decision 112; automated posting superseded above)
 
 Jim, 10 Nov 2026: "Cứ đăng X như cũ, không thay đổi gì." (keep posting to X as before, change nothing),
 and in Ops Product's chat: "Rủi ro Jim chấp nhận: luật của X cấm đăng tự động qua trình duyệt và

@@ -21,6 +21,18 @@ def _report_test_isolation_violations(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _x_neo_write_bar_lifted_for_the_suite(monkeypatch):
+    """30 Nov 2026 (R1 P2-3): production refuses every Neo post or edit on X in code
+    (neo_destination_handoff_v1.NEO_WRITE_PROHIBITED; Jim posts X by hand). The suite never
+    read the live routes file that held X before this, so its X flows keep replaying the Neo
+    machinery as before. The bar's own tests set it back from NEO_WRITE_PROHIBITED_DEFAULT
+    (test_x_no_website_automation.py, test_contentops_pause_hardening_20261130.py)."""
+    from live_contentops import neo_destination_handoff_v1 as handoff
+
+    monkeypatch.setattr(handoff, "NEO_WRITE_PROHIBITED", {})
+
+
+@pytest.fixture(autouse=True)
 def _disable_intake_lane_for_tests(monkeypatch, tmp_path):
     monkeypatch.setenv("CONTENTOPS_DAILY_APP_DISABLE_INTAKE_LANE", "1")
     # CC-297: tests and the processes they start never read Credential Manager or the live user

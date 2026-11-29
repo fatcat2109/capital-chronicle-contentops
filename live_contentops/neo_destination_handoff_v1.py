@@ -12,6 +12,7 @@ from threading import Lock
 from hashlib import sha256
 from datetime import datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 from typing import Mapping
 from urllib.parse import urlsplit, unquote
 
@@ -45,6 +46,18 @@ TELEGRAM_READ_RULE = ("Read only https://t.me/s/CapitalChronicle, with no sign-i
 NON_API_AUTOMATION_PROHIBITED = {
     "instagram_business": "INSTAGRAM_NON_API_AUTOMATION_PROHIBITED",
 }
+# R1 P2-3 (Ops Product, 30 Nov 2026): X's rules ban automating actions on its website, and
+# Jim posts X by hand. The routes-file entry alone was one hand edit or mis-merged restore
+# away from Neo posting on X again, so a Neo post or edit on X is refused here, in code,
+# whatever the routes file says, with the routes file's own cause (the daily decision checks
+# read that cause as "handed to Jim"). Unlike NON_API_AUTOMATION_PROHIBITED, this does not
+# make X a barred browser destination: X stays in the required set, X's official API
+# (mention replies) is untouched, and a possibly-sent X copy keeps its readback.
+# tests/conftest.py lifts it for the suite (tests never read the live routes file either);
+# the bar's own tests set it back from NEO_WRITE_PROHIBITED_DEFAULT.
+HAND_POSTED_CAUSE = "JIM_POSTS_BY_HAND_20261123"
+NEO_WRITE_PROHIBITED_DEFAULT = MappingProxyType({"x": HAND_POSTED_CAUSE})
+NEO_WRITE_PROHIBITED = dict(NEO_WRITE_PROHIBITED_DEFAULT)
 
 
 # A platform that suspends our account stops that account's routes only (Ops Product, 11 Nov 2026: Substack's
@@ -86,7 +99,8 @@ def suspend_route(destination, cause):
 
 
 def _prohibited_write(destination):
-    cause = NON_API_AUTOMATION_PROHIBITED.get(destination) or suspended_routes().get(destination)
+    cause = (NON_API_AUTOMATION_PROHIBITED.get(destination) or NEO_WRITE_PROHIBITED.get(destination)
+             or suspended_routes().get(destination))
     if cause is None:
         return None
     return {"status": "FAILED_BEFORE_WRITE", "definite_no_write": True, "reason_code": cause,

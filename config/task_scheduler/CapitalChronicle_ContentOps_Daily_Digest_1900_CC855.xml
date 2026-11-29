@@ -38,7 +38,7 @@
     <Hidden>true</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT40M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>PT75M</ExecutionTimeLimit>
     <Priority>7</Priority>
     <UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine>
   </Settings>

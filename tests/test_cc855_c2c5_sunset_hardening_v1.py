@@ -68,6 +68,9 @@ def test_c2_claude_sunset_boundary_clock_and_env():
     after = datetime(2026, 12, 4, 0, 0, 0, tzinfo=timezone.utc)
 
     assert editorial.CLAUDE_SUNSET_UTC == at_cutoff
+    # 30 Nov 2026: the cut-off is one setting; with no setting file (tests never read the
+    # live one) it is the 2026-12-03T17:00:00Z default.
+    assert editorial.claude_sunset_utc() == at_cutoff
     assert editorial.claude_sunset_active(before, env={}) is False
     assert editorial.claude_sunset_active("2026-12-03T16:59:59Z", env={}) is False
     assert editorial.claude_sunset_active(at_cutoff, env={}) is True

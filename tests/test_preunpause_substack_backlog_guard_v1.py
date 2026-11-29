@@ -13,7 +13,7 @@ Covers Cycle #31 / CC-692 requirements:
 - CLI scripts/reconcile_preunpause_outbox_v1.py: strict --dry-run default (byte-exact zero mutation),
   fail-closed interlocks (restored.json, active lease, fresh heartbeat, lock file, live process),
   clean idempotent --apply on scratch SQLite fixture across Subgroups A/B/D, expired derivatives,
-  dead-parent UNKNOWN_WRITE polling targets (O56/O58/O60/O61), and opt-in --retire-cc603-backfill.
+  dead-parent UNKNOWN_WRITE polling targets (O56/O58/O60/O61); CC603_PREPARED owed results stay untouched.
 """
 from __future__ import annotations
 
@@ -1130,7 +1130,7 @@ def test_cli_usage_and_interlocks_fail_closed_with_zero_writes(tmp_path, capsys)
 def test_cli_apply_settles_safely_preserves_readback_gates_and_is_idempotent(tmp_path, capsys):
     db_path, refs = _build_full_preunpause_fixture_db(tmp_path)
 
-    # Pass 1: --apply WITHOUT --retire-cc603-backfill (explicit copied-state replay clock; CC603 rows untouched).
+    # Pass 1: --apply (explicit copied-state replay clock; CC603 owed results untouched).
     rc = cli.main(
         ["--apply", "--db", str(db_path), "--now-utc", "2026-11-29T18:00:00Z", "--allow-copied-state-clock-override"]
     )
@@ -1193,10 +1193,10 @@ def test_cli_apply_settles_safely_preserves_readback_gates_and_is_idempotent(tmp
     assert store.get_outbox_message(refs["preserved_o57"][0])["status"] == UNKNOWN_WRITE
     assert store.get_platform_dispatch(refs["preserved_o57"][1])["status"] == UNKNOWN_WRITE
 
-    # All 9 CC603_PREPARED rows untouched by default!
+    # All 9 CC603_PREPARED rows untouched: owed results are never settled by this tool.
     assert all(store.get_outbox_message(cid)["status"] == "CC603_PREPARED" for cid in refs["cc603_ids"])
     assert res["post_audit_counts"]["cc603_backfill_prepared"] == 9
-    assert res["mutations"]["cc603_backfill_retired"] == []
+    assert "cc603_backfill_retired" not in res["mutations"]
 
     # Pass 2: idempotency check (second --apply produces 0 new settlements).
     rc2 = cli.main(
@@ -1210,23 +1210,23 @@ def test_cli_apply_settles_safely_preserves_readback_gates_and_is_idempotent(tmp
     assert res2["mutations"]["expired_derivative_ready_retired"] == []
     assert res2["mutations"]["dead_parent_unknown_writes_settled"] == []
 
-    # Pass 3: explicit --retire-cc603-backfill retires the 9 CC603_PREPARED rows cleanly.
-    rc3 = cli.main(
-        [
-            "--apply",
-            "--db",
-            str(db_path),
-            "--now-utc",
-            "2026-11-29T18:00:00Z",
-            "--allow-copied-state-clock-override",
-            "--retire-cc603-backfill",
-        ]
-    )
-    assert rc3 == cli.EXIT_OK
-    res3 = json.loads(capsys.readouterr().out)
-    assert len(res3["mutations"]["cc603_backfill_retired"]) == 9
-    assert res3["post_audit_counts"]["cc603_backfill_prepared"] == 0
-    assert all(store.get_outbox_message(cid)["status"] == "SETTLED" for cid in refs["cc603_ids"])
+    # Pass 3 (R3 #1, 30 Nov 2026): the option that settled the 9 owed CC-603 results is gone
+    # (decision 106: every posted call gets its result). argparse refuses it; nothing changes.
+    with pytest.raises(SystemExit) as refused:
+        cli.main(
+            [
+                "--apply",
+                "--db",
+                str(db_path),
+                "--now-utc",
+                "2026-11-29T18:00:00Z",
+                "--allow-copied-state-clock-override",
+                "--retire-cc603-backfill",
+            ]
+        )
+    assert refused.value.code == 2
+    capsys.readouterr()
+    assert all(store.get_outbox_message(cid)["status"] == "CC603_PREPARED" for cid in refs["cc603_ids"])
 
 
 def test_cc692_h1_end_to_end_real_reconcile_absence_and_negative_controls(tmp_path, capsys):

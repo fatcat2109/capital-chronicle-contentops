@@ -103,7 +103,8 @@ def resolve_owner_operation(profile, *, operation_id, request=None, now=None, re
         if preview_event_id:
             binding["preview_event_id"] = preview_event_id
         if editorial_agent not in (None, "codex"):
-            # CC-300 / CC-855: new Claude bindings are refused once the 2026-12-03T17:00:00Z sunset is active.
+            # CC-300 / CC-855: new Claude bindings are refused once the Claude sunset is active; its cut-off is
+            # the one setting native_desktop_editorial_v1.claude_sunset_utc() (default 2026-12-03T17:00:00Z).
             from live_contentops.native_desktop_editorial_v1 import assert_new_editorial_agent_allowed
             assert_new_editorial_agent_allowed(editorial_agent, now=binding["cutoff_utc"], env=os.environ)
             binding["editorial_agent"] = editorial_agent
