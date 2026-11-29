@@ -193,6 +193,11 @@ RAW_DEBUG_ENUM_RE = re.compile(
     r"|REVIEWED_PACKAGE_NOT_FOUND|DIGEST_BODY_FROM_NATIVE_PUBLISH_REQUEST)\b"
 )
 
+X_FEED_P1_PLAIN = "The X-list feed reported repeated capture failures; details are in diagnostics."
+DISPLAY_HYGIENE_PLACEHOLDER = "Detail moved to diagnostics."
+# R4A #6: no figure for fewer than five cases in anything shown to Jim.
+MIN_AUDIENCE_SAMPLE = 5
+
 _WRAP_WORK_ITEM_RE = re.compile(r"^cc689-(?:daily|weekly)-", re.IGNORECASE)
 _WRAP_TITLE_RE = re.compile(r"market wrap|daily digest|weekend wrap|week ahead", re.IGNORECASE)
 
@@ -1762,13 +1767,16 @@ def read_x_list_feed_header(feed_path: Path | None, *, now_dt: datetime) -> dict
         "last_good_capture_utc": health.get("last_good_capture_utc"),
         "last_good_age_seconds": _safe_num(health.get("last_good_age_seconds")),
         "p1_active": p1_active,
-        "p1_summary": str(p1_obj.get("plain"))[:240] if p1_obj and p1_obj.get("plain") else None,
+        # R4A #5: the feed's raw P1 text names causes such as CDP_UNAVAILABLE; it stays under
+        # diagnostics and the display shows a plain sentence, so an X-feed incident never stops the build.
+        "p1_summary": X_FEED_P1_PLAIN if p1_active else None,
         "last_heal_at_utc": last_heal_at,
         "diagnostics": {
             "source_path": str(path),
             "schema_version": header_doc.get("schema_version"),
             "raw_health_state": raw_health_state,
             "raw_capture_state": capture.get("state"),
+            "p1_plain": str(p1_obj.get("plain"))[:240] if p1_obj and p1_obj.get("plain") else None,
             "failure_cause": health.get("failure_cause"),
             "stale_after_seconds": stale_after,
             "interval_seconds": _safe_num(health.get("interval_seconds")),
@@ -2650,14 +2658,19 @@ def _build_audience_and_calls_section(desk_state: Mapping[str, Any]) -> dict[str
         med = _safe_num(row.get("median_views"))
         raw_cause = str(row.get("cause") or "") or None
         unsupported = raw_cause is not None and "VIEWS_UNSUPPORTED" in raw_cause
-        if med is not None:
+        sample_size = _safe_int(row.get("n")) or 0
+        withheld = med is not None and sample_size < MIN_AUDIENCE_SAMPLE
+        if med is not None and not withheld:
             platforms_with_views.add(str(row.get("platform") or ""))
         rows_summary.append({
             "type": str(row.get("type") or "Note"),
             "platform": str(row.get("platform") or ""),
-            "median_views": med,
-            "display": f"{int(round(med)):,}" if med is not None else "—",
-            "sample_size": _safe_int(row.get("n")) or 0,
+            # R4A #6: a median of fewer than five posts is withheld; the count is shown.
+            "median_views": None if withheld else med,
+            "display": (f"withheld (n={sample_size})" if withheld
+                        else f"{int(round(med)):,}" if med is not None else "—"),
+            "sample_size": sample_size,
+            "withheld_small_sample": withheld,
             "unsupported": unsupported,
             "diagnostics": {"raw_cause": raw_cause, "updated_at_utc": row.get("updated_at")},
         })
@@ -2757,6 +2770,26 @@ def assert_clean_primary_display(payload: Mapping[str, Any]) -> None:
                 raise DisplayHygieneError(f"RAW_DEBUG_ENUM_ON_PRIMARY_FIELD:{path}={match.group(0)}")
 
     _walk(payload, "$")
+
+
+def scrub_primary_display(payload: Mapping[str, Any]) -> tuple[Any, list[dict[str, str]]]:
+    """R4A #5: replace a primary display string that carries a raw debug enum, instead of failing
+    the whole build; the replaced paths and enums are returned for the top-level diagnostics."""
+    replaced: list[dict[str, str]] = []
+
+    def _walk(node: Any, path: str) -> Any:
+        if isinstance(node, Mapping):
+            return {k: (v if str(k) == "diagnostics" else _walk(v, f"{path}.{k}")) for k, v in node.items()}
+        if isinstance(node, list):
+            return [_walk(item, f"{path}[{idx}]") for idx, item in enumerate(node)]
+        if isinstance(node, str):
+            match = RAW_DEBUG_ENUM_RE.search(node)
+            if match:
+                replaced.append({"path": path, "enum": match.group(0)})
+                return DISPLAY_HYGIENE_PLACEHOLDER
+        return node
+
+    return _walk(payload, "$"), replaced
 
 
 # ---------------------------------------------------------------------------
@@ -2993,6 +3026,11 @@ def build_privateapp_newsroom_summary(
         "attention_map": attention_map,
         "audience_and_calls": audience_and_calls,
     })
+
+    # R4A #5: a raw debug enum on a display field is replaced and recorded, never fatal for the build.
+    summary, hygiene_replacements = scrub_primary_display(summary)
+    if hygiene_replacements:
+        summary["diagnostics"] = {"display_hygiene_replacements": hygiene_replacements}
 
     # Final mandatory fail-closed defense-in-depth gates before returning.
     assert_no_private_text_leaks(summary, forbidden_texts=captured_canaries)

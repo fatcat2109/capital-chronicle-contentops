@@ -359,6 +359,9 @@ def normalize_live_map_envelope(raw_map: Mapping[str, Any]) -> dict[str, Any]:
                 else:
                     pub_prob = None
                 norm_branches.append({
+                    # R2 #6: Main's branch ids and flip clocks reach the projection so page triggers use them.
+                    "branch_id": b.get("branch_id") or "",
+                    "flipped_at_utc": b.get("flipped_at_utc"),
                     "kind": b.get("kind") or b.get("case") or b.get("branch_type") or b.get("role") or "alternative",
                     "summary": b.get("summary") or b.get("market_move") or b.get("description") or b.get("expected_move") or "",
                     "probability_pct": pub_prob,
@@ -420,6 +423,10 @@ def normalize_live_map_envelope(raw_map: Mapping[str, Any]) -> dict[str, Any]:
             "computed_metrics": _filter_public_computed_metrics(raw.get("computed_metrics")),
             "decision_points": norm_dps,
             "history": raw.get("history") or [],
+            "active_branch_id": raw.get("active_branch_id") or "",
+            "prior_active_branch_id": raw.get("prior_active_branch_id") or "",
+            "branch_flipped": raw.get("branch_flipped") is True,
+            "branch_flip_at_utc": raw.get("branch_flip_at_utc") or raw.get("last_branch_flip_utc"),
         }
         # Pass private keys through ONLY so attention.project_public_register harvests _private_texts
         # and strips them completely from the public output.
@@ -1031,7 +1038,8 @@ def detect_material_shifts(
             reasons.append(TRIGGER_NEW_TOP_FIVE)
             public_lines.append("This market force entered Capital Chronicle's top five watched themes.")
 
-        # 2. Scenario branch flip
+        # 2. Scenario branch flip. R4A #1: only Main's structured fields count (the active branch id,
+        # the dominant branch, or Main's own flip flag below). A reworded base summary is no flip.
         branch_flipped = False
         if prev_state is not None:
             curr_active = det_theme.get("active_branch_id")
@@ -1042,9 +1050,6 @@ def detect_material_shifts(
             elif det_theme["dominant_branch_kind"] != prev_state.get("dominant_branch_kind"):
                 branch_flipped = True
                 shift_details["branch_flip_kind"] = "DOMINANT_BRANCH_CHANGED"
-            elif det_theme["base_thesis_fingerprint"] != prev_state.get("base_thesis_fingerprint"):
-                branch_flipped = True
-                shift_details["branch_flip_kind"] = "BASE_THESIS_FLIPPED"
         if det_theme.get("explicit_branch_flipped"):
             flip_marker = det_theme.get("branch_flip_at_utc") or det_theme["material_change_hash"]
             prev_marker = prev_state.get("last_branch_flip_marker") if prev_state else None
@@ -1313,7 +1318,8 @@ def render_market_force_flash(
     previous_url = None
     if previous_page:
         previous_url = str(previous_page.get("canonical_url") or "")
-        if not previous_url or find_forbidden_link(previous_url):
+        if (not previous_url or find_forbidden_link(previous_url)
+                or not attention._SUBSTACK_URL.fullmatch(previous_url)):  # R2 #10
             raise ValueError("ATTENTION_MAP_PREVIOUS_PAGE_URL_INVALID")
         prior_at = previous_page.get("published_at_utc") or previous_page.get("as_of_utc")
         prior_label = public_date(attention.utc(prior_at)) if prior_at else "earlier edition"
@@ -1438,8 +1444,7 @@ def render_market_force_flash(
             "credit": tv.CREDIT,
         },
         "revision_fingerprint": public_theme["revision_fingerprint"],
-        "base_case_fingerprint": public_theme["base_case_fingerprint"],
-        "branch_flip_signature": public_theme["branch_flip_signature"],
+        **attention.page_trigger_fields(public_theme),
         "native_payload": {"title": title, "subtitle": subtitle, "body_markdown": body},
         "media_assets": media_assets,
     }
@@ -1464,6 +1469,7 @@ def render_flash_social_copy(
     """Render concise short social copy for one of the 10 platforms with zero truncation."""
     if not canonical_url or find_forbidden_link(canonical_url):
         raise ValueError("PREVIEW_HOST_LINK_FORBIDDEN")
+    attention.require_page_link(canonical_url)  # R2 #10
     if destination not in attention._PLATFORM_LIMITS:
         raise ValueError("MARKET_FORCES_SOCIAL_DESTINATION_INVALID:" + str(destination))
 
@@ -1780,8 +1786,7 @@ def poll_live_attention_map(
                 "published_at_utc": now.isoformat(),
                 "as_of_utc": public_reg["as_of_utc"],
                 "revision_fingerprint": flash_page["revision_fingerprint"],
-                "base_case_fingerprint": flash_page["base_case_fingerprint"],
-                "branch_flip_signature": flash_page["branch_flip_signature"],
+                **{key: flash_page.get(key) for key in attention.page_trigger_fields(shift["public_theme"])},
             }
         elif prev_page:
             updated_entry["latest_page"] = dict(prev_page)
@@ -1882,26 +1887,36 @@ def render_session_sync_pulse(
     page_links: Mapping[str, str] | None = None,
     max_themes: int = 3,
     private_texts: tuple[str, ...] | list[str] = (),
+    max_age_minutes: int | None = DEFAULT_MAX_MAP_AGE_MINUTES,
 ) -> dict[str, Any]:
     """Render a concise Session-Sync Market Forces Pulse for Pre-Asia, Pre-London, or Pre-US open.
+
+    R4A #2: the map must be fresh (60 minutes by default) and the pulse prints the map's own clock.
+    R4A #3: with no session given and no window matching, there is no pulse (never "Pre-US").
 
     Safe to embed directly into `market_wrap_editorial_v1.article_for()` (require_notice=False
     since the wrap prints both Decision 40 notices once at the end).
     """
     if register_or_public.get("schema_version") == attention.SCHEMA_VERSION:
         public_reg = register_or_public
+        if as_of_utc is not None:
+            attention.require_fresh_register(public_reg, as_of_utc=as_of_utc, max_age_minutes=max_age_minutes)
     else:
-        projected = project_live_attention_map(register_or_public, as_of_utc=as_of_utc, max_age_minutes=None)
+        projected = project_live_attention_map(register_or_public, as_of_utc=as_of_utc,
+                                               max_age_minutes=max_age_minutes)
         public_reg = projected["public_register"]
 
     stamp = attention.utc(as_of_utc or public_reg["as_of_utc"])
-    resolved_session = session or session_sync_window_at(stamp) or SESSION_PRE_US
+    resolved_session = session or session_sync_window_at(stamp)
+    if resolved_session is None:
+        raise ValueError("MARKET_FORCES_SESSION_WINDOW_NONE")
     if resolved_session not in SESSION_LABELS:
         raise ValueError("MARKET_FORCES_SESSION_INVALID:" + str(resolved_session))
 
     session_label = SESSION_LABELS[resolved_session]
     heading = f"Session-sync market forces — {session_label}"
-    clock_et = et(stamp)
+    map_stamp = attention.utc(public_reg["as_of_utc"])
+    clock_et = et(map_stamp)
     page_links = page_links or {}
     recent_flashes = list(recent_flashes or [])
     flashed_ids = [str(f.get("theme_id") or "") for f in recent_flashes if f.get("theme_id")]
@@ -1931,13 +1946,12 @@ def render_session_sync_pulse(
         ]
         if market_label:
             parts.append(f"Lead market: {market_label}.")
-        next_dp = theme["decision_points"][0] if theme.get("decision_points") else None
+        next_dp = attention.next_decision_point(theme, stamp)
         if next_dp:
             parts.append(f"Next catalyst: {next_dp['when_et']} — {next_dp['title'].rstrip('.')}.")
         url = page_links.get(tid)
         if url:
-            if find_forbidden_link(url):
-                raise ValueError("PREVIEW_HOST_LINK_FORBIDDEN")
+            attention.require_page_link(url)  # R2 #10
             parts.append(f"Scenario page: {url}")
         bullet = " ".join(parts)
         lines.append(bullet)
@@ -1951,8 +1965,8 @@ def render_session_sync_pulse(
             summary_list[0] if isinstance(summary_list, list) and summary_list else item.get("summary") or ""
         )
         url = str(item.get("canonical_url") or "")
-        if url and find_forbidden_link(url):
-            raise ValueError("PREVIEW_HOST_LINK_FORBIDDEN")
+        if url:
+            attention.require_page_link(url)  # R2 #10
         if not name or not summary:
             continue
         flash_clock = item.get("clock_et") or (
@@ -1987,6 +2001,7 @@ def render_session_sync_pulse(
         "session_label": session_label,
         "heading": heading,
         "as_of_utc": stamp.isoformat(),
+        "map_as_of_utc": map_stamp.isoformat(),
         "as_of_et": clock_et,
         "markdown": markdown,
         "theme_ids": [t["theme_id"] for t in prioritized],
@@ -2002,6 +2017,7 @@ def validate_session_sync_pulse(
     *,
     register_or_public: Mapping[str, Any] | None,
     private_texts: tuple[str, ...] | list[str] = (),
+    max_age_minutes: int | None = DEFAULT_MAX_MAP_AGE_MINUTES,
 ) -> dict[str, Any]:
     """Validate a pre-rendered session-sync pulse with full register figure traceability and private-text checks (M2)."""
     if not isinstance(pulse, Mapping) or pulse.get("schema_version") != PULSE_SCHEMA_VERSION:
@@ -2010,11 +2026,14 @@ def validate_session_sync_pulse(
         raise ValueError("SESSION_SYNC_PULSE_REGISTER_REQUIRED")
     if register_or_public.get("schema_version") == attention.SCHEMA_VERSION:
         public_reg = register_or_public
+        if pulse.get("as_of_utc"):
+            attention.require_fresh_register(public_reg, as_of_utc=pulse["as_of_utc"],
+                                             max_age_minutes=max_age_minutes)
     else:
         projected = project_live_attention_map(
             register_or_public,
             as_of_utc=pulse.get("as_of_utc"),
-            max_age_minutes=None,
+            max_age_minutes=max_age_minutes,  # R4A #2
         )
         public_reg = projected["public_register"]
 
@@ -2057,6 +2076,7 @@ def render_session_sync_social_bundle(
     """Render concise 10-platform short social copy for a session-sync market forces pulse."""
     if not canonical_url or find_forbidden_link(canonical_url):
         raise ValueError("PREVIEW_HOST_LINK_FORBIDDEN")
+    attention.require_page_link(canonical_url)  # R2 #10
     session_label = pulse["session_label"]
     clock_et = pulse["as_of_et"]
     top_lines = list(pulse.get("top_lines") or [])

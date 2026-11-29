@@ -263,11 +263,16 @@ def test_all_four_material_shift_triggers_fire_cleanly_and_market_odds_stay_in_w
         for leak in ("79%", "17%", "17 pp", "62%", "Kalshi", "Polymarket", "FedWatch"):
             assert leak not in social["full_text"]
 
-    # Verify immutable page registration refuses mutation.
+    # Verify immutable page registration: a same-revision re-run gets the held page back unchanged
+    # (R2 #12); a different revision under the same page id is refused.
     mutated = deepcopy(page)
     mutated["native_payload"]["body_markdown"] += "\nTampered."
+    held = hi.register_flash_page(store, mutated, output_dir=tmp_path / "pages")
+    assert "Tampered." not in held["native_payload"]["body_markdown"]
+    other_revision = deepcopy(page)
+    other_revision["revision_fingerprint"] = "0" * 64
     with pytest.raises(ValueError, match="CC817_THEME_PAGE_IMMUTABLE"):
-        hi.register_flash_page(store, mutated, output_dir=tmp_path / "pages")
+        hi.register_flash_page(store, other_revision, output_dir=tmp_path / "pages")
 
 
 def test_per_theme_cooldown_branch_flip_bypass_and_exactly_once_idempotency(tmp_path):
@@ -561,6 +566,15 @@ def test_cc807_contract_worked_fixture_alignment_and_zero_leak(tmp_path):
                         "market_implied_delta_1h_pp": -25.0,
                         "invalidation": "Official filing confirms Jensen Huang resumes CEO duties.",
                     },
+                    {
+                        "branch_id": "interim_standstill",
+                        "kind": "bull",
+                        "summary": "No immediate CEO change occurs while AI demand guidance reassures equity markets.",
+                        "probability_pct": 20.0,
+                        "probability_source": "capital_chronicle",
+                        "cc_probability_pct": 20.0,
+                        "invalidation": "The board names a permanent chief executive.",
+                    },
                 ],
                 "active_branch_id": "huang_returns",
                 "prior_active_branch_id": "outsider_ceo_named",
@@ -660,7 +674,25 @@ _CC807_CONTRACT_PATH = Path(r"C:\CapitalChronicleScratch\t3-trial-20261124\deliv
 def _load_real_worked_live_snapshot() -> dict:
     assert _CC807_CONTRACT_PATH.is_file(), f"Missing CC-807 contract: {_CC807_CONTRACT_PATH}"
     doc = json.loads(_CC807_CONTRACT_PATH.read_bytes().decode("utf-8"))
-    return deepcopy(doc["worked_live_snapshot"])
+    snap = deepcopy(doc["worked_live_snapshot"])
+    # Ops Product, 30 Nov 2026 (R2 #1 and #11): as delivered, theme 1's base case writes a destination
+    # level ("to test 160") and the theme has no bull case, so it is now left out of public output
+    # (test_cc817_public_fixes_20261130.py pins that). These detector tests need theme 1 public, so the
+    # copy gets the wording and the bull case Main's CC-807 prompt must produce.
+    theme = snap["themes"][0]
+    base = next(b for b in theme["branches"] if b.get("kind") == "base")
+    base["summary"] = ("The US-Japan rate gap widens to cycle highs while Ministry of Finance intervention "
+                       "risk caps upside near the watch zone.")
+    theme["branches"].append({
+        "branch_id": "fed_hold_boj_hold",
+        "kind": "bull",
+        "summary": "Both central banks hold and carry demand keeps the dollar firm against the yen.",
+        "probability_pct": 0.0,
+        "probability_source": "capital_chronicle",
+        "cc_probability_pct": 0.0,
+        "invalidation": "US 2-year yields fall below the recent range.",
+    })
+    return snap
 
 
 def test_h1_worked_live_snapshot_catalyst_hit_never_blames_future_fomc_or_poisons_ledger(tmp_path):
@@ -891,29 +923,33 @@ def test_m2_prerendered_session_sync_pulse_traceability_and_l1_x_length_guard(tm
     )
     manuscript = wrap_editorial.draft(deepcopy(pack), tmp_path / "m2", call=select_first)
 
-    # 1. Pre-rendered pulse without a register MUST fail closed.
+    def omitted_with(case_pack, cause):
+        article, _ = wrap_editorial.article_for(case_pack, manuscript)
+        assert "Session-sync market forces" not in article["substack_body_markdown"]
+        assert "session_sync_pulse" not in article
+        gaps = article[wrap_editorial.ATTENTION_INTERNAL_KEY]["gaps"]
+        assert any(g["part"] == "session_sync_pulse" and cause in g["cause"] for g in gaps), gaps
+
+    # 1. Pre-rendered pulse without a register fails closed: the pulse is left out, the wrap stands.
     pack_no_reg = deepcopy(pack)
     pack_no_reg["session_sync_pulse"] = deepcopy(pulse)
-    with pytest.raises(ValueError, match="SESSION_SYNC_PULSE_REGISTER_REQUIRED"):
-        wrap_editorial.article_for(pack_no_reg, manuscript)
+    omitted_with(pack_no_reg, "SESSION_SYNC_PULSE_REGISTER_REQUIRED")
 
-    # 2. Pre-rendered pulse carrying an unbound figure MUST fail closed with register traceability.
+    # 2. Pre-rendered pulse carrying an unbound figure fails closed with register traceability.
     pack_unbound = deepcopy(pack)
     bad_pulse = deepcopy(pulse)
     bad_pulse["markdown"] += "\n- Unbound forecast figure: 77.7%."
     bad_pulse["public_register"] = projected["public_register"]
     pack_unbound["session_sync_pulse"] = bad_pulse
-    with pytest.raises(ValueError, match="ATTENTION_MAP_UNBOUND_FIGURE"):
-        wrap_editorial.article_for(pack_unbound, manuscript)
+    omitted_with(pack_unbound, "ATTENTION_MAP_UNBOUND_FIGURE")
 
-    # 3. Pre-rendered pulse echoing stripped private X-list/wire text MUST fail closed.
+    # 3. Pre-rendered pulse echoing stripped private X-list/wire text fails closed.
     pack_private = deepcopy(pack)
     leak_pulse = deepcopy(pulse)
     leak_pulse["markdown"] += "\n- Private Bloomberg wire copy that must never appear in public pages."
     leak_pulse["public_register"] = projected["public_register"]
     pack_private["session_sync_pulse"] = leak_pulse
-    with pytest.raises(ValueError, match="PLAN_ANALYSIS_PRIVATE_X_LIST_FORBIDDEN"):
-        wrap_editorial.article_for(pack_private, manuscript)
+    omitted_with(pack_private, "PLAN_ANALYSIS_PRIVATE_X_LIST_FORBIDDEN")
 
     # 4. Valid pre-rendered pulse with its bound public_register passes cleanly.
     pack_ok = deepcopy(pack)

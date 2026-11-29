@@ -142,14 +142,20 @@ def stage(store, pack, manuscript, folder, *, media=prepare_media):
     if held := store.get_outbox_message(identity):
         return json.loads(held["payload"])
     article, markets = editorial.article_for(pack, manuscript)
+    # R2 #7: the attention map's private strings and dropped-part causes stay out of the public
+    # article record (manifest, run context, corpus); they live in their own internal file.
+    internal = article.pop(editorial.ATTENTION_INTERNAL_KEY, None)
+    private_texts = (internal or {}).get("private_texts") or ()
     article, assets = media(pack, article, markets, folder)
     plan = make_plan(pack, article, assets, folder)
     article_payloads = {destination: editorial.derivative_payload(article, select_media(assets, destination, article=article),
-        "https://capitalchronicle.substack.com/p/pending-publication", destination)
+        "https://capitalchronicle.substack.com/p/pending-publication", destination, private_texts=private_texts)
         for destination in (*ROUTES[1:], "linkedin_company")}
     files = {"article_manifest_v1.json": article, "wrap-pack.json": pack, "wrap-manuscript.json": manuscript,
              "run_context_v1.json": {"article": article, "selection": {}, "media": {"assets": assets}},
              "native_derivative_previews_v1.json": {"packages": article_payloads}}
+    if internal is not None:
+        files[editorial.ATTENTION_INTERNAL_FILE] = internal
     for name, value in files.items():
         save(folder / name, value)
     packet = {"identity": identity, "plan": plan, "media_assets": assets,
@@ -195,7 +201,9 @@ def before_write(coordinator, intent, destination):
             raise ValueError("WRAP_CANONICAL_LINK_UNCONFIRMED")
         article = read_json(Path(plan["output_dir"]) / "article_manifest_v1.json")
         assets = select_media(packet["media_assets"], destination, article=article)
-        expected = editorial.derivative_payload(article, assets, canonical, destination)
+        internal_path = Path(plan["output_dir"]) / editorial.ATTENTION_INTERNAL_FILE
+        private_texts = read_json(internal_path).get("private_texts") or () if internal_path.is_file() else ()
+        expected = editorial.derivative_payload(article, assets, canonical, destination, private_texts=private_texts)
         actual = intent.get("native_payload")
         if actual != expected:
             raise ValueError("WRAP_DERIVATIVE_TEXT_OR_MEDIA_CHANGED")

@@ -12,7 +12,7 @@ never Antigravity (CC-801 / decision 168).
 """
 from __future__ import annotations
 
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from hashlib import sha256
 from html import escape
@@ -57,6 +57,13 @@ LIVE_STATUSES = frozenset({"emerging", "active", "resolving"})
 VALID_STATUSES = frozenset({"emerging", "active", "resolving", "resolved"})
 TOP_THEME_COUNT = 5
 SOCIAL_TOP_COUNT = 3
+# R2 #5 (Ops Product, 30 Nov 2026): the weekly section reads the twice-weekly register; Thursday
+# 08:00 GMT+7 to the Sunday wrap is about four days, so a map older than five days is not shown.
+DEFAULT_WEEKLY_MAX_AGE_MINUTES = 5 * 24 * 60
+# R2 #6: a base case "changes" when our own chance moves by this many points or more.
+BASE_CASE_PROBABILITY_CHANGE_PP = 10
+# R2 #11 (decision 158): print base, bull, bear, then any other case.
+_BRANCH_ORDER = {"base": 0, "bull": 1, "bear": 2, "alternative": 3}
 
 # Allow-listed public display names that satisfy Jim's decision 107 (futures/ETF reference)
 # while keeping raw CFD codes (US500, USOIL, XAUUSD, BTCUSD, USTEC) out of public prose.
@@ -111,7 +118,15 @@ _PRIVATE_WATCH_KINDS = frozenset({"x_account", "x_list", "wire_headline", "priva
 
 _NON_ET_CLOCK = re.compile(
     r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\b"
-    r"|\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:Z|UTC)\b",
+    r"|\b\d{1,2}:\d{2}(?::\d{2})?\s*(?:Z|UTC)\b"
+    # R2 #8 (decision 90): other venues' clocks and named city times are not ET.
+    # (GMT+7 and UTC+7 are left to the shared decision-90 check, which names them.)
+    r"|\b\d{1,2}(?:(?::\d{2}){1,2}\s*(?:[ap]\.?m\.?\s*)?|\s*[ap]\.?m\.?\s*)"
+    r"(?:GMT(?!\s*[+＋]\s*0?7(?!\d))|BST|CET|CEST|EET|EEST|WET|JST|KST|HKT|SGT|AEDT|AEST|NZDT|NZST|IST|"
+    r"London|Tokyo|Frankfurt|Sydney|Beijing|Shanghai|Singapore|Zurich|Paris|Seoul)\b"
+    r"|\b(?:GMT|UTC)\s*[+−-]\s*(?!0?7(?!\d))\d{1,2}(?::?\d{2})?\b"
+    r"|\b(?:Tokyo|London|Sydney|Frankfurt|Beijing|Shanghai|Singapore|Zurich|Paris|Seoul|Hong\s+Kong|"
+    r"Wellington|Mumbai|Berlin)\s+time\b",
     re.I,
 )
 _BOOK_OR_RESPONSE = re.compile(
@@ -143,7 +158,59 @@ _OWN_ESTIMATE_HEADING = re.compile(
 )
 _NUM_TOKEN = re.compile(r"(?<![\w.])[+−-]?\d+(?:,\d{3})*(?:\.\d+)?%?(?!\w|\.\d)")
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9_-]{1,80}$")
-_SUBSTACK_URL = re.compile(r"^https://capitalchronicle\.substack\.com/p/[a-z0-9][a-z0-9-]*$")
+# R2 #10: a theme or flash page link is our own Substack post, never a borrowed host.
+_SUBSTACK_URL = re.compile(r"^https://capitalchronicle\.substack\.com/p/[a-z0-9][a-z0-9_-]*/?$")
+# R2 #10: only an official publisher's page is labelled "official schedule"; any other link is a "source".
+_OFFICIAL_HOST_SUFFIXES = (
+    ".gov", ".gov.uk", ".go.jp", ".europa.eu", ".gc.ca", ".gov.au", ".govt.nz", ".admin.ch",
+    "boj.or.jp", "bankofengland.co.uk", "snb.ch", "bankofcanada.ca", "bundesbank.de", "destatis.de",
+    "opec.org", "imf.org", "bis.org", "oecd.org",
+)
+# R2 #2 (decision 44, CC-788): third-party odds as a number, however the sentence is phrased.
+_UNNAMED_ODDS_VERB = re.compile(
+    r"\b(?:traders?|investors?|markets?|futures|options|swaps?|OIS|pricing|odds)\s+"
+    r"(?:now\s+|still\s+|already\s+)?(?:see|sees|saw|price|prices|priced|put|puts|assign|assigns|imply|implies|"
+    r"implied|give|gives|show|shows|expect|expects|place|places)\s+"
+    r"(?:(?:about|around|roughly|nearly|near|almost|over|under|an?|the|odds\s+of|a\s+chance\s+of)\s+)*"
+    r"\d+(?:\.\d+)?\s*(?:%|percent\b|per\s*cent\b|cents?\b|¢)",
+    re.I,
+)
+_CHANCE_FIGURE = re.compile(
+    r"\b\d+(?:\.\d+)?\s*(?:%|percent\b|per\s*cent\b)\s+(?:chance|odds|probability|likelihood)\b", re.I
+)
+# R2 #2: market_lean_words and priced_in_words are words only by contract.
+_WORDS_ONLY_FIGURE = re.compile(
+    r"\d+(?:\.\d+)?\s*(?:%|percent\b|per\s*cent\b|pp\b|percentage\s+points?\b|cents?\b|¢)", re.I
+)
+_MARKET_LEAN_SEGMENT = re.compile(r"\bMarket lean:[^\n]*")
+# R2 #1 (decisions 40 and 157, CC-817): a level appears only as a watch line or an invalidation,
+# never as a destination ("to test 160", "into 160", "rallies to 162", "toward $4,200").
+_DEST_NUMBER = r"[+−-]?[$€£¥]?\s?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[kK]?"
+_RANGE_JOIN = r"\s*(?:-|–|—|to)\s*"
+_PRICE_DESTINATION = re.compile(
+    r"\b(?P<verb>to|toward|towards|into|(?:re-?)?test(?:s|ed|ing)?|reach(?:es|ed|ing)?|hit(?:s|ting)?)\s+"
+    r"(?:(?:the|a|an|its|their|fresh|new|about|around|roughly|near|nearly|above|below|beyond|over|under|"
+    r"at\s+least|as\s+(?:high|low|far)\s+as)\s+){0,3}"
+    r"(?P<num>" + _DEST_NUMBER + r")(?!\w|[.,]\d)"
+    r"(?:(?P<range>" + _RANGE_JOIN + _DEST_NUMBER + r"(?!\w|[.,]\d))"
+    r"|(?!" + _RANGE_JOIN + r"[+−-]?[$€£¥]?\d))"
+    r"(?!\s*(?:%|percent\b|per\s*cent\b|pp\b|bps?\b|basis\s+points?\b|percentage\s+points?\b|cents?\b|¢|"
+    r"normal\s+days?\b|(?:trading\s+)?days?\b|weeks?\b|months?\b|quarters?\b|years?\b|yrs?\b|hours?\b|hrs?\b|"
+    r"minutes?\b|mins?\b|sessions?\b|meetings?\b|cuts?\b|hikes?\b|moves?\b|standard\s+deviations?\b|sigmas?\b|"
+    r"times\b|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\b|[ap]\.?m\.?(?!\w)|ET\b|EST\b|EDT\b|"
+    r"[:/]\d|-[A-Za-z]|of\s+\d|out\s+of\b|in\s+\d))",
+    re.I,
+)
+_TRAILING_NUMBER = re.compile(_DEST_NUMBER + r"\s*$")
+_FROM_NUMBER = re.compile(r"\bfrom\s+(?:the\s+)?(?:about\s+|around\s+)?" + _DEST_NUMBER + r"\s*$", re.I)
+_INDEX_NAME = re.compile(r"\b(?:Nasdaq|S&P|Russell|Nikkei|FTSE|DAX|Stoxx|CAC|ASX|Dow)[- ]?\d+\s*$", re.I)
+# Where a level belongs: invalidation lines, watch signals and an undated watch condition.
+_DESTINATION_EXEMPT = re.compile(
+    r"What would prove (?:the|it|this)[^\n:]{0,60}wrong:[^\n]*|\bInvalidation:[^\n]*|"
+    r"\bWatch signals?:[^\n]*|\bUndated \([^)\n]*\)",
+    re.I,
+)
+_SENTENCE_BREAK = re.compile(r"(?<=[.!?;])\s+")
 _PLATFORM_LIMITS = {
     "x": 280,
     "threads": 500,
@@ -166,6 +233,91 @@ def utc(value: Any) -> datetime:
     if stamp.tzinfo is None:
         raise ValueError("ATTENTION_MAP_EXPLICIT_UTC_CLOCK_REQUIRED")
     return stamp.astimezone(timezone.utc)
+
+
+def price_destination(text: str) -> str | None:
+    """R2 #1: the first price level written as a destination, or None."""
+    for match in _PRICE_DESTINATION.finditer(str(text or "")):
+        before = text[:match.start()]
+        if (match.group("verb").casefold() == "to" and _TRAILING_NUMBER.search(before)
+                and not _FROM_NUMBER.search(before) and not _INDEX_NAME.search(before)):
+            continue  # "near 7,072 to 7,087": a range joined by "to", not a destination
+        digits = re.sub(r"[^\d.]", "", match.group("num"))
+        if (not match.group("range") and re.fullmatch(r"\d{4}", digits) and 1990 <= int(digits) <= 2100
+                and not re.search(r"[$€£¥]", match.group("num"))):
+            continue  # a year
+        return " ".join(match.group(0).split())
+    return None
+
+
+def _without_destinations(text: str) -> tuple[str, int]:
+    """Drop each sentence (or ";" clause) that writes a price destination; keep the rest."""
+    if not text or price_destination(text) is None:
+        return text, 0
+    parts = [part for part in _SENTENCE_BREAK.split(text) if part]
+    kept = [part for part in parts if price_destination(part) is None]
+    return " ".join(kept).strip().rstrip(";").strip(), len(parts) - len(kept)
+
+
+def _words_only(text: str) -> str:
+    """R2 #2: a words-only field that carries a %, percent, pp or cents figure is blanked."""
+    if text and (_WORDS_ONLY_FIGURE.search(text) or _UNNAMED_MARKET_ODDS.search(text)
+                 or (_PREDICTION_WORD.search(text) and _numbers(text))):
+        return ""
+    return text
+
+
+def require_page_link(url: Any) -> str:
+    """R2 #10: theme, flash and wrap page links are our own Substack posts only."""
+    text = str(url or "")
+    if find_forbidden_link(text):
+        raise ValueError("PREVIEW_HOST_LINK_FORBIDDEN")
+    if not _SUBSTACK_URL.fullmatch(text):
+        raise ValueError("ATTENTION_MAP_PAGE_LINK_NOT_ALLOWED")
+    return text
+
+
+def source_label(url: Any) -> str:
+    """R2 #10: "official schedule" only for an official publisher's host; otherwise "source"."""
+    host = (urlsplit(str(url or "")).hostname or "").casefold()
+    for suffix in _OFFICIAL_HOST_SUFFIXES:
+        bare = suffix.lstrip(".")
+        if host == bare or host.endswith("." + bare):
+            return "official schedule"
+    return "source"
+
+
+def require_fresh_register(public_register: Mapping[str, Any], *, as_of_utc: Any = None,
+                           max_age_minutes: int | None = DEFAULT_WEEKLY_MAX_AGE_MINUTES) -> Mapping[str, Any]:
+    """R2 #5: an already-projected register still obeys the cutoff and the age cap."""
+    if as_of_utc is None:
+        return public_register
+    now = utc(as_of_utc)
+    reg_as_of = utc(public_register["as_of_utc"])
+    if reg_as_of > now:
+        raise ValueError("ATTENTION_MAP_REGISTER_AFTER_CUTOFF")
+    if max_age_minutes is not None and now - reg_as_of > timedelta(minutes=max_age_minutes):
+        raise ValueError("ATTENTION_MAP_REGISTER_STALE")
+    return public_register
+
+
+def next_decision_point(theme: Mapping[str, Any], as_of_utc: Any) -> dict[str, Any] | None:
+    """R2 #5: the first decision point not yet in the past (an undated watch condition always counts)."""
+    now = utc(as_of_utc)
+    for point in theme.get("decision_points") or []:
+        if point.get("at_utc"):
+            if utc(point["at_utc"]) < now:
+                continue
+        elif point.get("scheduled_date"):
+            if date.fromisoformat(point["scheduled_date"]) < now.astimezone(ET).date():
+                continue
+        return dict(point)
+    return None
+
+
+def public_register_copy(public_register: Mapping[str, Any]) -> dict[str, Any]:
+    """R2 #7: the register as a public article may hold it, without the private strings."""
+    return {key: value for key, value in public_register.items() if key != "_private_texts"}
 
 
 def _normalize_market(value: Any) -> str | None:
@@ -330,10 +482,15 @@ def _project_decision_point(raw: Mapping[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def _project_branch(raw: Mapping[str, Any]) -> dict[str, Any]:
+def _project_branch(raw: Mapping[str, Any], notes: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    notes = notes if notes is not None else []
     raw_kind = str(raw.get("kind") or raw.get("case") or "alternative").strip().casefold()
     kind, default_label = _BRANCH_KIND_MAP.get(raw_kind, ("alternative", "Alternative case"))
     summary = _clean_text(raw.get("summary") or raw.get("market_move") or raw.get("description") or "")
+    summary, dropped = _without_destinations(summary)
+    if dropped:
+        notes.append({"field": f"branches.{kind}.summary", "cause": "ATTENTION_MAP_PRICE_DESTINATION_DROPPED",
+                      "count": dropped})
     if not summary:
         raise ValueError("ATTENTION_MAP_BRANCH_SUMMARY_REQUIRED")
     invalidation = _clean_text(raw.get("invalidation") or raw.get("what_proves_wrong") or "")
@@ -348,29 +505,44 @@ def _project_branch(raw: Mapping[str, Any]) -> dict[str, Any]:
         # (Kalshi, Polymarket, CME FedWatch, options) never prints a number.
         own_probability = None
     market_lean_words = _clean_text(raw.get("market_lean_words") or "")
-    if market_lean_words and (_PREDICTION_WORD.search(market_lean_words) and _numbers(market_lean_words)):
-        raise ValueError("ATTENTION_MAP_MARKET_ODDS_NUMBER_FORBIDDEN")
-    if market_lean_words and _UNNAMED_MARKET_ODDS.search(market_lean_words):
-        raise ValueError("ATTENTION_MAP_MARKET_ODDS_NUMBER_FORBIDDEN")
+    words = _words_only(market_lean_words)
+    if market_lean_words and not words:
+        # R2 #2: words only by contract; a figure here is third-party odds, so the field is left out.
+        notes.append({"field": f"branches.{kind}.market_lean_words", "cause": "ATTENTION_MAP_WORDS_ONLY_FIGURE_DROPPED"})
+    market_lean_words, dropped = _without_destinations(words)
+    if dropped:
+        notes.append({"field": f"branches.{kind}.market_lean_words", "cause": "ATTENTION_MAP_PRICE_DESTINATION_DROPPED",
+                      "count": dropped})
+    branch_id = _clean_text(raw.get("branch_id") or "")
     return {
         "kind": kind,
         "label": default_label,
+        "branch_id": branch_id or None,
         "summary": summary,
         "probability_pct": own_probability,
         "probability_label": "Capital Chronicle estimate" if own_probability is not None else None,
         "market_lean_words": market_lean_words or None,
         "invalidation": invalidation,
+        "flipped_at_utc": utc(raw["flipped_at_utc"]).isoformat() if raw.get("flipped_at_utc") else None,
     }
 
 
-def _project_causal_chain(raw: Mapping[str, Any]) -> dict[str, Any] | None:
+def _project_causal_chain(raw: Mapping[str, Any], notes: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+    notes = notes if notes is not None else []
     market = _normalize_market(raw.get("asset") or raw.get("market"))
     if not market:
         return None
-    event = _clean_text(raw.get("event") or "")
-    channel = _clean_text(raw.get("channel") or "")
-    sign = _clean_text(raw.get("sign") or raw.get("direction") or "")
-    rough_size = _clean_text(raw.get("rough_size") or raw.get("size") or "")
+    fields = {}
+    for name, value in (("event", raw.get("event")), ("channel", raw.get("channel")),
+                        ("sign", raw.get("sign") or raw.get("direction")),
+                        ("rough_size", raw.get("rough_size") or raw.get("size"))):
+        text, dropped = _without_destinations(_clean_text(value or ""))
+        if dropped:
+            # R2 #1: "+1.0 to +1.8 normal days into 160" keeps its sized clauses and loses the level.
+            notes.append({"field": f"causal_chains.{market}.{name}", "cause": "ATTENTION_MAP_PRICE_DESTINATION_DROPPED",
+                          "count": dropped})
+        fields[name] = text
+    event, channel, sign, rough_size = fields["event"], fields["channel"], fields["sign"], fields["rough_size"]
     if not event or not channel:
         return None
     return {
@@ -417,11 +589,165 @@ def _project_computed_metrics(raw_metrics: Any) -> list[dict[str, str]]:
     return _filter_public_computed_metrics(raw_metrics)
 
 
+def _project_theme(raw: Mapping[str, Any], *, theme_id: str, reg_as_of: datetime,
+                   notes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Project one theme; any ValueError drops this theme only (R2 #4, rule C1)."""
+    name = _clean_text(raw.get("name"))
+    one_line, dropped = _without_destinations(_clean_text(raw.get("one_line") or raw.get("summary")))
+    if dropped:
+        notes.append({"field": "one_line", "cause": "ATTENTION_MAP_PRICE_DESTINATION_DROPPED", "count": dropped})
+    status = str(raw.get("status") or "").strip().casefold()
+    rank = raw.get("rank")
+    if not name or not one_line or status not in VALID_STATUSES:
+        raise ValueError("ATTENTION_MAP_THEME_IDENTITY_OR_STATUS_INVALID:" + theme_id)
+    if price_destination(name):
+        raise ValueError("ATTENTION_MAP_PRICE_DESTINATION_FORBIDDEN:" + theme_id)
+    if type(rank) is not int or rank < 1:
+        raise ValueError("ATTENTION_MAP_THEME_RANK_INVALID:" + theme_id)
+
+    first_seen = utc(raw.get("first_seen_utc"))
+    updated_at = utc(raw.get("updated_at_utc"))
+    if first_seen > updated_at or updated_at > reg_as_of:
+        raise ValueError("ATTENTION_MAP_THEME_CLOCK_INVALID:" + theme_id)
+
+    chains = [
+        chain
+        for item in (raw.get("causal_chains") or [])
+        if isinstance(item, Mapping) and (chain := _project_causal_chain(item, notes)) is not None
+    ]
+    lead_market = _normalize_market(raw.get("lead_market")) or (chains[0]["market"] if chains else None)
+    affected: list[str] = []
+    for market_id in raw.get("affected_markets") or [c["market"] for c in chains]:
+        normalized = _normalize_market(market_id)
+        if normalized and normalized not in affected:
+            affected.append(normalized)
+    if lead_market and lead_market not in affected:
+        affected.insert(0, lead_market)
+
+    raw_branches = raw.get("branches") or []
+    if not isinstance(raw_branches, list) or not 2 <= len(raw_branches) <= 5:
+        raise ValueError("ATTENTION_MAP_BRANCH_COUNT_INVALID:" + theme_id)
+    branches = [_project_branch(b, notes) for b in raw_branches if isinstance(b, Mapping)]
+    base_branches = [b for b in branches if b["kind"] == "base"]
+    if len(base_branches) != 1:
+        raise ValueError("ATTENTION_MAP_SINGLE_BASE_CASE_REQUIRED:" + theme_id)
+    if not {"bull", "bear"} <= {b["kind"] for b in branches}:
+        # R2 #11 (decision 158): base, bull and bear cases.
+        raise ValueError("ATTENTION_MAP_BULL_AND_BEAR_CASES_REQUIRED:" + theme_id)
+    branches.sort(key=lambda b: _BRANCH_ORDER.get(b["kind"], len(_BRANCH_ORDER)))
+    base = base_branches[0]
+
+    decision_points: list[dict[str, Any]] = []
+    for item in raw.get("decision_points") or []:
+        if not isinstance(item, Mapping) or (dp := _project_decision_point(item)) is None:
+            continue
+        if price_destination(dp["title"]):
+            notes.append({"field": "decision_points.title", "cause": "ATTENTION_MAP_PRICE_DESTINATION_DROPPED",
+                          "id": dp["id"]})
+            continue
+        decision_points.append(dp)
+    decision_points.sort(key=lambda row: (row["sort_key"], row["id"]))
+    history: list[dict[str, str]] = []
+    for entry in raw.get("history") or []:
+        if not isinstance(entry, Mapping):
+            continue
+        summary_line, dropped = _without_destinations(_clean_text(entry.get("summary") or entry.get("change") or ""))
+        if dropped:
+            notes.append({"field": "history.summary", "cause": "ATTENTION_MAP_PRICE_DESTINATION_DROPPED",
+                          "count": dropped})
+        if not summary_line or not entry.get("at_utc"):
+            continue
+        stamp = utc(entry["at_utc"])
+        if stamp > reg_as_of:
+            raise ValueError("ATTENTION_MAP_HISTORY_AFTER_CUTOFF:" + theme_id)
+        history.append({
+            "at_utc": stamp.isoformat(),
+            "date_et": public_date(stamp),
+            "summary": summary_line,
+        })
+
+    words: dict[str, str] = {}
+    for field in ("market_lean_words", "priced_in_words"):
+        original = _clean_text(raw.get(field) or "")
+        text = _words_only(original)
+        if original and not text:
+            # R2 #2: words only by contract; a figure here is third-party odds, so the field is left out.
+            notes.append({"field": field, "cause": "ATTENTION_MAP_WORDS_ONLY_FIGURE_DROPPED"})
+        text, dropped = _without_destinations(text)
+        if dropped:
+            notes.append({"field": field, "cause": "ATTENTION_MAP_PRICE_DESTINATION_DROPPED", "count": dropped})
+        words[field] = text
+    market_lean_words, priced_in_words = words["market_lean_words"], words["priced_in_words"]
+    computed_metrics = _project_computed_metrics(raw.get("computed_metrics"))
+
+    # R2 #6: Main's own structured fields decide a flip; text rewording never does.
+    active_branch_id = _clean_text(raw.get("active_branch_id") or "") or None
+    branch_flipped = raw.get("branch_flipped") is True
+    active = next((b for b in branches if active_branch_id and b.get("branch_id") == active_branch_id), None)
+    flip_at = raw.get("branch_flip_at_utc") or raw.get("last_branch_flip_utc") or (active or {}).get("flipped_at_utc")
+    branch_flip_marker = None
+    if branch_flipped:
+        prior_active = _clean_text(raw.get("prior_active_branch_id") or "")
+        branch_flip_marker = utc(flip_at).isoformat() if flip_at else f"{prior_active}->{active_branch_id or ''}"
+
+    # Deterministic fingerprints govern when a new dated page is created vs linked unchanged.
+    base_case_fingerprint = sha256_of({
+        "base_branch_id": base.get("branch_id"),
+        "invalidation": base["invalidation"],
+    })
+    branch_flip_signature = sha256_of({
+        "active_branch_id": active_branch_id,
+        "branch_flip_marker": branch_flip_marker,
+    })
+    # The revision only names a page edition (its id); it never decides that a new page is due.
+    revision_fingerprint = sha256_of({
+        "status": status,
+        "base": base_case_fingerprint,
+        "flip": branch_flip_signature,
+        "branches": [{k: b[k] for k in ("kind", "branch_id", "summary", "probability_pct",
+                                         "market_lean_words", "invalidation")} for b in branches],
+        "chains": chains,
+        "market_lean_words": market_lean_words,
+        "priced_in_words": priced_in_words,
+    })
+
+    return {
+        "theme_id": theme_id,
+        "name": name,
+        "one_line": one_line,
+        "status": status,
+        "rank": rank,
+        "first_seen_utc": first_seen.isoformat(),
+        "first_seen_et": public_date(first_seen),
+        "updated_at_utc": updated_at.isoformat(),
+        "updated_at_et": public_date(updated_at),
+        "lead_market": lead_market,
+        "lead_tv_symbol": tv.SYMBOLS[lead_market] if lead_market in tv.SYMBOLS else None,
+        "affected_markets": affected,
+        "causal_chains": chains,
+        "branches": branches,
+        "market_lean_words": market_lean_words,
+        "priced_in_words": priced_in_words,
+        "computed_metrics": computed_metrics,
+        "decision_points": decision_points,
+        "history": history,
+        "active_branch_id": active_branch_id,
+        "branch_flipped": branch_flipped,
+        "branch_flip_marker": branch_flip_marker,
+        "base_probability_pct": base["probability_pct"],
+        "base_case_fingerprint": base_case_fingerprint,
+        "branch_flip_signature": branch_flip_signature,
+        "revision_fingerprint": revision_fingerprint,
+    }
+
+
 def project_public_register(register: Mapping[str, Any], *, as_of_utc: Any = None) -> dict[str, Any]:
     """Read CC-807 / §4.A theme register strictly through an allow-list.
 
     Strips prepared responses, open positions, sizes, surprise maps, raw X-list
     posts, wire headlines, targets, and prediction-market numeric probabilities.
+    A theme that cannot be projected is left out and named in ``dropped_themes``
+    (R2 #4, rule C1); only a register with no publishable theme is refused.
     """
     if not isinstance(register, Mapping):
         raise ValueError("ATTENTION_MAP_REGISTER_OBJECT_REQUIRED")
@@ -435,122 +761,25 @@ def project_public_register(register: Mapping[str, Any], *, as_of_utc: Any = Non
     private_texts = _extract_private_texts(register)
     seen_ids: set[str] = set()
     projected: list[dict[str, Any]] = []
+    dropped_themes: list[dict[str, str]] = []
+    projection_notes: list[dict[str, Any]] = []
 
     for raw in raw_themes:
-        if not isinstance(raw, Mapping):
-            raise ValueError("ATTENTION_MAP_THEME_OBJECT_REQUIRED")
-        theme_id = str(raw.get("theme_id") or "").strip().lower()
-        if not _SLUG.fullmatch(theme_id) or theme_id in seen_ids:
-            raise ValueError("ATTENTION_MAP_THEME_ID_INVALID:" + theme_id)
-        seen_ids.add(theme_id)
-
-        name = _clean_text(raw.get("name"))
-        one_line = _clean_text(raw.get("one_line") or raw.get("summary"))
-        status = str(raw.get("status") or "").strip().casefold()
-        rank = raw.get("rank")
-        if not name or not one_line or status not in VALID_STATUSES:
-            raise ValueError("ATTENTION_MAP_THEME_IDENTITY_OR_STATUS_INVALID:" + theme_id)
-        if type(rank) is not int or rank < 1:
-            raise ValueError("ATTENTION_MAP_THEME_RANK_INVALID:" + theme_id)
-
-        first_seen = utc(raw.get("first_seen_utc"))
-        updated_at = utc(raw.get("updated_at_utc"))
-        if first_seen > updated_at or updated_at > reg_as_of:
-            raise ValueError("ATTENTION_MAP_THEME_CLOCK_INVALID:" + theme_id)
-
-        chains = [
-            chain
-            for item in (raw.get("causal_chains") or [])
-            if isinstance(item, Mapping) and (chain := _project_causal_chain(item)) is not None
-        ]
-        lead_market = _normalize_market(raw.get("lead_market")) or (chains[0]["market"] if chains else None)
-        affected: list[str] = []
-        for market_id in raw.get("affected_markets") or [c["market"] for c in chains]:
-            normalized = _normalize_market(market_id)
-            if normalized and normalized not in affected:
-                affected.append(normalized)
-        if lead_market and lead_market not in affected:
-            affected.insert(0, lead_market)
-
-        raw_branches = raw.get("branches") or []
-        if not isinstance(raw_branches, list) or not 2 <= len(raw_branches) <= 5:
-            raise ValueError("ATTENTION_MAP_BRANCH_COUNT_INVALID:" + theme_id)
-        branches = [_project_branch(b) for b in raw_branches if isinstance(b, Mapping)]
-        base_branches = [b for b in branches if b["kind"] == "base"]
-        if len(base_branches) != 1:
-            raise ValueError("ATTENTION_MAP_SINGLE_BASE_CASE_REQUIRED:" + theme_id)
-        base = base_branches[0]
-
-        decision_points = sorted(
-            [
-                dp
-                for item in (raw.get("decision_points") or [])
-                if isinstance(item, Mapping) and (dp := _project_decision_point(item)) is not None
-            ],
-            key=lambda row: (row["sort_key"], row["id"]),
-        )
-        history: list[dict[str, str]] = []
-        for entry in raw.get("history") or []:
-            if not isinstance(entry, Mapping):
-                continue
-            summary_line = _clean_text(entry.get("summary") or entry.get("change") or "")
-            if not summary_line or not entry.get("at_utc"):
-                continue
-            stamp = utc(entry["at_utc"])
-            if stamp > reg_as_of:
-                raise ValueError("ATTENTION_MAP_HISTORY_AFTER_CUTOFF:" + theme_id)
-            history.append({
-                "at_utc": stamp.isoformat(),
-                "date_et": public_date(stamp),
-                "summary": summary_line,
-            })
-
-        market_lean_words = _clean_text(raw.get("market_lean_words") or "")
-        priced_in_words = _clean_text(raw.get("priced_in_words") or "")
-        computed_metrics = _project_computed_metrics(raw.get("computed_metrics"))
-
-        # Deterministic fingerprints govern when a new dated page is created vs linked unchanged.
-        base_case_fingerprint = sha256_of({
-            "summary": base["summary"],
-            "probability_pct": base["probability_pct"],
-            "invalidation": base["invalidation"],
-        })
-        branch_flip_signature = sha256_of([
-            {"kind": b["kind"], "summary": b["summary"], "probability_pct": b["probability_pct"]}
-            for b in branches
-        ])
-        revision_fingerprint = sha256_of({
-            "status": status,
-            "base": base_case_fingerprint,
-            "branches": branch_flip_signature,
-            "chains": chains,
-            "priced_in_words": priced_in_words,
-        })
-
-        projected.append({
-            "theme_id": theme_id,
-            "name": name,
-            "one_line": one_line,
-            "status": status,
-            "rank": rank,
-            "first_seen_utc": first_seen.isoformat(),
-            "first_seen_et": public_date(first_seen),
-            "updated_at_utc": updated_at.isoformat(),
-            "updated_at_et": public_date(updated_at),
-            "lead_market": lead_market,
-            "lead_tv_symbol": tv.SYMBOLS[lead_market] if lead_market in tv.SYMBOLS else None,
-            "affected_markets": affected,
-            "causal_chains": chains,
-            "branches": branches,
-            "market_lean_words": market_lean_words,
-            "priced_in_words": priced_in_words,
-            "computed_metrics": computed_metrics,
-            "decision_points": decision_points,
-            "history": history,
-            "base_case_fingerprint": base_case_fingerprint,
-            "branch_flip_signature": branch_flip_signature,
-            "revision_fingerprint": revision_fingerprint,
-        })
+        theme_id = str(raw.get("theme_id") or "").strip().lower() if isinstance(raw, Mapping) else ""
+        notes: list[dict[str, Any]] = []
+        try:
+            if not isinstance(raw, Mapping):
+                raise ValueError("ATTENTION_MAP_THEME_OBJECT_REQUIRED")
+            if not _SLUG.fullmatch(theme_id) or theme_id in seen_ids:
+                raise ValueError("ATTENTION_MAP_THEME_ID_INVALID:" + theme_id)
+            seen_ids.add(theme_id)
+            projected.append(_project_theme(raw, theme_id=theme_id, reg_as_of=reg_as_of, notes=notes))
+        except (ValueError, TypeError, KeyError) as exc:
+            dropped_themes.append({"theme_id": theme_id, "cause": str(exc)[:200] or type(exc).__name__})
+            continue
+        projection_notes.extend({"theme_id": theme_id, **note} for note in notes)
+    if not projected:
+        raise ValueError("ATTENTION_MAP_THEMES_REQUIRED:" + ";".join(d["cause"] for d in dropped_themes)[:400])
 
     projected.sort(key=lambda row: (row["rank"], row["theme_id"]))
     live_themes = [t for t in projected if t["status"] in LIVE_STATUSES]
@@ -561,6 +790,8 @@ def project_public_register(register: Mapping[str, Any], *, as_of_utc: Any = Non
         "themes": projected,
         "live_theme_ids": [t["theme_id"] for t in live_themes],
         "top_theme_ids": [t["theme_id"] for t in live_themes[:TOP_THEME_COUNT]],
+        "dropped_themes": dropped_themes,
+        "projection_notes": projection_notes,
     }
     public_doc["register_sha256"] = sha256_of(public_doc)
     public_doc["_private_texts"] = private_texts
@@ -649,8 +880,21 @@ def validate_attention_map_copy(
 
     # Strip our own explicitly labelled estimate headings before checking unnamed market odds.
     scrubbed_for_odds = _OWN_ESTIMATE_HEADING.sub("Case", plain_no_links)
-    if _UNNAMED_MARKET_ODDS.search(scrubbed_for_odds):
+    if _UNNAMED_MARKET_ODDS.search(scrubbed_for_odds) or _UNNAMED_ODDS_VERB.search(scrubbed_for_odds):
         raise ValueError("ATTENTION_MAP_MARKET_ODDS_NUMBER_FORBIDDEN")
+    # R2 #2: "a 95% chance" is a third-party number unless the sentence is about our own case or
+    # labels it ours (our own chances must still trace to the register below).
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+", scrubbed_for_odds):
+        if (_CHANCE_FIGURE.search(sentence) and "capital chronicle" not in sentence.casefold()
+                and not _PREDICTION_WORD.search(sentence)  # a named source is refused below, by name
+                and not re.search(r"\b(?:base|bull|bear|alternative)\s+case\b", sentence, re.I)):
+            raise ValueError("ATTENTION_MAP_MARKET_ODDS_NUMBER_FORBIDDEN")
+    # R2 #2: the market's lean is words only, whatever the phrasing.
+    if any(_WORDS_ONLY_FIGURE.search(segment) for segment in _MARKET_LEAN_SEGMENT.findall(plain_no_links)):
+        raise ValueError("ATTENTION_MAP_MARKET_ODDS_NUMBER_FORBIDDEN")
+    # R2 #1 (decisions 40 and 157): a level appears only as a watch line or an invalidation.
+    if price_destination(_DESTINATION_EXEMPT.sub(" ", plain_no_links)):
+        raise ValueError("ATTENTION_MAP_PRICE_DESTINATION_FORBIDDEN")
 
     all_private = list(private_texts)
     if public_register and public_register.get("_private_texts"):
@@ -733,8 +977,19 @@ def plan_theme_pages(
                 "as_of_utc": stamp.isoformat(),
             })
             continue
+        # R2 #6: Main's structured fields decide. A base case changes when its branch id or its
+        # invalidation changes, or our own chance moves 10 points or more; a branch flips when
+        # Main's active branch changes or Main marks a new flip. Rewording never makes a page.
         base_changed = theme["base_case_fingerprint"] != prior.get("base_case_fingerprint")
-        branch_flipped = theme["branch_flip_signature"] != prior.get("branch_flip_signature")
+        prior_prob, prob = prior.get("base_probability_pct"), theme.get("base_probability_pct")
+        if (isinstance(prior_prob, (int, float)) and isinstance(prob, (int, float))
+                and abs(prob - prior_prob) >= BASE_CASE_PROBABILITY_CHANGE_PP):
+            base_changed = True
+        prior_active = prior.get("active_branch_id")
+        branch_flipped = bool(theme.get("active_branch_id") and prior_active
+                              and theme["active_branch_id"] != prior_active)
+        if theme.get("branch_flipped") and theme.get("branch_flip_marker") != prior.get("branch_flip_marker"):
+            branch_flipped = True
         if base_changed or branch_flipped:
             reason = "BASE_CASE_CHANGED" if base_changed else "BRANCH_FLIPPED"
             decisions.append({
@@ -788,7 +1043,8 @@ def render_theme_page(
     previous_url = None
     if previous_page:
         previous_url = str(previous_page.get("canonical_url") or "")
-        if not previous_url or find_forbidden_link(previous_url):
+        if (not previous_url or find_forbidden_link(previous_url)
+                or not _SUBSTACK_URL.fullmatch(previous_url)):  # R2 #10
             raise ValueError("ATTENTION_MAP_PREVIOUS_PAGE_URL_INVALID")
         prior_at = previous_page.get("published_at_utc") or previous_page.get("as_of_utc")
         prior_label = public_date(utc(prior_at)) if prior_at else "earlier edition"
@@ -909,10 +1165,20 @@ def render_theme_page(
             "credit": tv.CREDIT,
         },
         "revision_fingerprint": public_theme["revision_fingerprint"],
-        "base_case_fingerprint": public_theme["base_case_fingerprint"],
-        "branch_flip_signature": public_theme["branch_flip_signature"],
+        **page_trigger_fields(public_theme),
         "native_payload": {"title": title, "subtitle": subtitle, "body_markdown": body},
         "media_assets": media_assets,
+    }
+
+
+def page_trigger_fields(public_theme: Mapping[str, Any]) -> dict[str, Any]:
+    """R2 #6: what plan_theme_pages compares against a held page (keep these on every page record)."""
+    return {
+        "base_case_fingerprint": public_theme["base_case_fingerprint"],
+        "branch_flip_signature": public_theme["branch_flip_signature"],
+        "base_probability_pct": public_theme.get("base_probability_pct"),
+        "active_branch_id": public_theme.get("active_branch_id"),
+        "branch_flip_marker": public_theme.get("branch_flip_marker"),
     }
 
 
@@ -924,10 +1190,18 @@ def register_theme_page(store, page_packet: Mapping[str, Any], *, output_dir: Pa
     previous = store.get_outbox_message(page_id)
     if previous:
         held = json.loads(previous["payload"])
-        if (held.get("revision_fingerprint") != page_packet["revision_fingerprint"]
-                or held.get("native_payload") != page_packet["native_payload"]):
+        if held.get("revision_fingerprint") != page_packet["revision_fingerprint"]:
             raise ValueError("CC817_THEME_PAGE_IMMUTABLE")
+        # R2 #12: a same-day re-run (a new Codex draft of the same revision) gets the page already
+        # held; the held page is the one that publishes and it is never edited.
         return held
+    # R2 #12 (decision 82): each theme or flash page carries TradingView's own chart.
+    charts = [asset for asset in page_packet.get("media_assets") or []
+              if asset.get("modality") == "tradingview_chart_snapshot"]
+    if not charts:
+        raise ValueError("CC817_THEME_PAGE_CHART_REQUIRED")
+    for asset in charts:
+        tv.validate_snapshot_asset(asset, {"market_asset": page_packet["lead_market"]})
 
     folder = Path(output_dir) / page_id
     folder.mkdir(parents=True, exist_ok=True)
@@ -999,30 +1273,57 @@ def require_immutable_theme_page(intent: Mapping[str, Any]) -> None:
         raise ValueError("CC817_THEME_PAGE_IMMUTABLE")
 
 
+def _all_private(public_register: Mapping[str, Any] | None, private_texts) -> list[str]:
+    merged = list(private_texts or ())
+    if public_register and public_register.get("_private_texts"):
+        merged.extend(public_register["_private_texts"])
+    return merged
+
+
+def _optional_page_link(url: Any) -> str | None:
+    return require_page_link(url) if url else None
+
+
 def render_weekly_section(
     public_register: Mapping[str, Any],
     *,
     page_links: Mapping[str, str] | None = None,
     page_decisions: list[Mapping[str, Any]] | None = None,
     private_texts: tuple[str, ...] | list[str] = (),
+    as_of_utc: Any = None,
 ) -> dict[str, Any]:
-    """Render the Sunday wrap lead section: 'The week ahead: what the market is watching'."""
+    """Render the Sunday wrap lead section: 'The week ahead: what the market is watching'.
+
+    R2 #4 (rule C1): each theme block is checked on its own; a theme that fails any public
+    filter is left out and named in ``dropped_themes`` while the rest of the section stands.
+    """
     page_links = page_links or {}
     decision_by_id = {d["theme_id"]: d for d in (page_decisions or [])}
+    clock = as_of_utc or public_register["as_of_utc"]
     live_themes = [t for t in public_register["themes"] if t["status"] in LIVE_STATUSES]
     top_five = live_themes[:TOP_THEME_COUNT]
     remaining = live_themes[TOP_THEME_COUNT:]
+    all_private = _all_private(public_register, private_texts)
+
+    def check(text: str, extra: tuple[str, ...] = ()) -> None:
+        validate_attention_map_copy(text, public_register=public_register, require_notice=False,
+                                    private_texts=all_private, extra_allowed_sources=extra)
 
     blocks: list[str] = [f"## {WEEKLY_SECTION_HEADING}"]
     top_three_lines: list[str] = []
     extra_sources: list[str] = []
+    kept_top: list[str] = []
+    social_theme_ids: list[str] = []
+    dropped: list[dict[str, str]] = []
 
-    for index, theme in enumerate(top_five, start=1):
+    for theme in top_five:
         tid = theme["theme_id"]
         decision = decision_by_id.get(tid) or {}
-        url = page_links.get(tid) or decision.get("latest_page_url")
-        if url and find_forbidden_link(url):
-            raise ValueError("PREVIEW_HOST_LINK_FORBIDDEN")
+        try:
+            url = _optional_page_link(page_links.get(tid) or decision.get("latest_page_url"))
+        except ValueError as exc:
+            dropped.append({"theme_id": tid, "part": "weekly_section", "cause": str(exc)[:200]})
+            continue
 
         lines = [f"### {theme['name']} ({theme['status']})"]
         for branch in theme["branches"]:
@@ -1035,51 +1336,72 @@ def render_weekly_section(
         )
         if chains_text:
             lines.append(f"Markets affected: {chains_text}.")
-        next_dp = theme["decision_points"][0] if theme.get("decision_points") else None
+        next_dp = next_decision_point(theme, clock)
         if next_dp:
             lines.append(f"Next decision point: {next_dp['when_et']} — {next_dp['title'].rstrip('.')}.")
         base = next(b for b in theme["branches"] if b["kind"] == "base")
         lines.append(f"What would prove the base case wrong: {base['invalidation'].rstrip('.')}.")
 
+        block_sources: list[str] = []
         if decision.get("action") == "UNCHANGED_LINK_LATEST" and decision.get("no_change_since_et"):
             since = decision["no_change_since_et"]
-            extra_sources.append(since)
+            block_sources.append(since)
             if url:
                 lines.append(f"Scenario page (no change since {since}): {url}")
             else:
                 lines.append(f"Scenario page: no change since {since}.")
         elif url:
             lines.append(f"Scenario page: {url}")
-        blocks.append("\n".join(lines))
+        block = "\n".join(lines)
+        try:
+            check(block, tuple(block_sources))
+        except ValueError as exc:
+            dropped.append({"theme_id": tid, "part": "weekly_section", "cause": str(exc)[:200]})
+            continue
+        blocks.append(block)
+        extra_sources.extend(block_sources)
+        kept_top.append(tid)
+        social_line = f"{theme['name']}: {theme['one_line'].rstrip('.')}."
+        try:
+            check(social_line)
+        except ValueError as exc:
+            dropped.append({"theme_id": tid, "part": "social_line", "cause": str(exc)[:200]})
+            continue
+        social_theme_ids.append(tid)
+        if len(top_three_lines) < SOCIAL_TOP_COUNT:
+            top_three_lines.append(social_line)
 
-        if index <= SOCIAL_TOP_COUNT:
-            top_three_lines.append(f"{theme['name']}: {theme['one_line'].rstrip('.')}.")
-
+    kept_other: list[str] = []
     if remaining:
         other_lines = ["### Other live themes"]
         for theme in remaining:
             tid = theme["theme_id"]
-            url = page_links.get(tid) or (decision_by_id.get(tid) or {}).get("latest_page_url")
-            if url and find_forbidden_link(url):
-                raise ValueError("PREVIEW_HOST_LINK_FORBIDDEN")
-            suffix = f" ({url})" if url else ""
-            other_lines.append(f"- {theme['name']} ({theme['status']}): {theme['one_line'].rstrip('.')}.{suffix}")
-        blocks.append("\n".join(other_lines))
+            try:
+                url = _optional_page_link(page_links.get(tid) or (decision_by_id.get(tid) or {}).get("latest_page_url"))
+                suffix = f" ({url})" if url else ""
+                line = f"- {theme['name']} ({theme['status']}): {theme['one_line'].rstrip('.')}.{suffix}"
+                check(line)
+            except ValueError as exc:
+                dropped.append({"theme_id": tid, "part": "other_live_themes", "cause": str(exc)[:200]})
+                continue
+            other_lines.append(line)
+            kept_other.append(tid)
+        if len(other_lines) > 1:
+            blocks.append("\n".join(other_lines))
 
+    if not kept_top and not kept_other:
+        raise ValueError("ATTENTION_MAP_NO_PUBLISHABLE_THEMES:"
+                         + ";".join(f"{d['theme_id']}={d['cause']}" for d in dropped)[:400])
     markdown = "\n\n".join(blocks)
-    validate_attention_map_copy(
-        markdown,
-        public_register=public_register,
-        require_notice=False,
-        private_texts=private_texts,
-        extra_allowed_sources=tuple(extra_sources),
-    )
+    check(markdown, tuple(extra_sources))
     return {
         "heading": WEEKLY_SECTION_HEADING,
         "markdown": markdown,
-        "top_theme_ids": [t["theme_id"] for t in top_five],
-        "other_theme_ids": [t["theme_id"] for t in remaining],
+        "top_theme_ids": kept_top,
+        "other_theme_ids": kept_other,
         "top_three_lines": top_three_lines,
+        "social_theme_ids": social_theme_ids,
+        "dropped_themes": dropped,
     }
 
 
@@ -1089,12 +1411,22 @@ def merge_weekly_calendar(
     *,
     start_utc: Any,
     end_utc: Any,
+    private_texts: tuple[str, ...] | list[str] = (),
+    dropped: list[dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Merge the wrap's coming-week official calendar with dated theme decision points in ET order."""
+    """Merge the wrap's coming-week official calendar with dated theme decision points in ET order.
+
+    R2 #3: each theme row passes the attention map's own filters (X handles and X-list wording,
+    verbatim private text, AI labels, non-ET clocks, price destinations, figure traceability);
+    a row that fails is left out and named in ``dropped``. R2 #10: a theme row is labelled
+    "official schedule" only when its link is an official publisher's page.
+    """
     start = utc(start_utc)
     end = utc(end_utc)
     merged: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
+    dropped = dropped if dropped is not None else []
+    all_private = _all_private(public_register, private_texts)
 
     def dedupe_key(day_or_stamp: str, title: str) -> tuple[str, str]:
         return (day_or_stamp[:10], re.sub(r"[^a-z0-9]+", " ", title.casefold()).strip())
@@ -1111,6 +1443,7 @@ def merge_weekly_calendar(
             "name": row["name"],
             "qualifier": row.get("qualifier", ""),
             "source_url": row.get("source_url"),
+            "source_label": "official schedule",
             "sort_key": stamp,
             "origin": "official_calendar",
         })
@@ -1136,13 +1469,22 @@ def merge_weekly_calendar(
             key = dedupe_key(sort_key, dp["title"])
             if key in seen_keys:
                 continue
+            name = f"{dp['title']} ({theme['name']})"
+            try:
+                validate_attention_map_copy(f"- {dp['when_et']} — {name}", public_register=public_register,
+                                            require_notice=False, private_texts=all_private)
+            except ValueError as exc:
+                dropped.append({"theme_id": theme["theme_id"], "part": "coming_week_events",
+                                "id": dp["id"], "cause": str(exc)[:200]})
+                continue
             seen_keys.add(key)
             merged.append({
                 "id": f"theme-dp-{theme['theme_id']}-{dp['id']}",
                 "time": dp["when_et"],
-                "name": f"{dp['title']} ({theme['name']})",
+                "name": name,
                 "qualifier": "",
                 "source_url": dp.get("source_url"),
+                "source_label": source_label(dp.get("source_url")),
                 "sort_key": sort_key,
                 "origin": "attention_map",
             })
@@ -1151,13 +1493,26 @@ def merge_weekly_calendar(
     return merged
 
 
-def render_daily_wrap_theme_updates(changed_pages: list[Mapping[str, Any]]) -> str:
-    """One line with link per mid-week new theme page for the next CC-689 daily wrap."""
+def render_daily_wrap_theme_updates(
+    changed_pages: list[Mapping[str, Any]],
+    *,
+    public_register: Mapping[str, Any] | None = None,
+    private_texts: tuple[str, ...] | list[str] = (),
+    dropped: list[dict[str, str]] | None = None,
+) -> str:
+    """One line with link per mid-week new theme page for the next CC-689 daily wrap.
+
+    R2 #12: with the register, each line also gets its private texts and the figure check;
+    R2 #4 (rule C1): a line that fails is left out and named in ``dropped``.
+    """
+    dropped = dropped if dropped is not None else []
+    all_private = _all_private(public_register, private_texts)
     lines: list[str] = []
     for entry in changed_pages or []:
         url = str(entry.get("canonical_url") or "")
         if not url or find_forbidden_link(url):
             raise ValueError("PREVIEW_HOST_LINK_FORBIDDEN")
+        require_page_link(url)
         name = _clean_text(entry.get("theme_name") or entry.get("name") or "")
         summary = _clean_text(entry.get("summary") or entry.get("one_line") or "")
         date_et = _clean_text(entry.get("date_et") or "")
@@ -1165,7 +1520,14 @@ def render_daily_wrap_theme_updates(changed_pages: list[Mapping[str, Any]]) -> s
             raise ValueError("ATTENTION_MAP_DAILY_UPDATE_FIELDS_REQUIRED")
         stamp = f" ({date_et})" if date_et else ""
         line = f"- {name}{stamp}: {summary.rstrip('.')}. {url}"
-        validate_attention_map_copy(line, require_notice=False)
+        try:
+            validate_attention_map_copy(line, public_register=public_register, require_notice=False,
+                                        private_texts=all_private,
+                                        extra_allowed_sources=(date_et,) if date_et else ())
+        except ValueError as exc:
+            dropped.append({"theme_id": str(entry.get("theme_id") or name), "part": "daily_theme_update",
+                            "cause": str(exc)[:200]})
+            continue
         lines.append(line)
     return "\n".join(lines)
 
@@ -1177,14 +1539,25 @@ def render_short_social_lead(
     destination: str,
     credit: str = "",
     private_texts: tuple[str, ...] | list[str] = (),
+    theme_ids: list[str] | tuple[str, ...] | None = None,
 ) -> dict[str, Any]:
-    """Short platform version: top three themes, one line each, plus confirmed Substack link."""
+    """Short platform version: top three themes, one line each, plus confirmed Substack link.
+
+    ``theme_ids`` (from render_weekly_section's ``social_theme_ids``) keeps the lead to themes
+    whose lines already passed every filter with the private texts (R2 #4).
+    """
     if not canonical_url or find_forbidden_link(canonical_url):
         raise ValueError("PREVIEW_HOST_LINK_FORBIDDEN")
+    require_page_link(canonical_url)
     if destination not in _PLATFORM_LIMITS:
         raise ValueError("ATTENTION_MAP_SOCIAL_DESTINATION_INVALID:" + str(destination))
     limit = _PLATFORM_LIMITS[destination]
-    live_themes = [t for t in public_register["themes"] if t["status"] in LIVE_STATUSES][:SOCIAL_TOP_COUNT]
+    live_themes = [t for t in public_register["themes"] if t["status"] in LIVE_STATUSES]
+    if theme_ids is not None:
+        allowed_ids = list(theme_ids)
+        live_themes = sorted((t for t in live_themes if t["theme_id"] in allowed_ids),
+                             key=lambda t: allowed_ids.index(t["theme_id"]))
+    live_themes = live_themes[:SOCIAL_TOP_COUNT]
     if not live_themes:
         raise ValueError("ATTENTION_MAP_NO_LIVE_THEMES")
 

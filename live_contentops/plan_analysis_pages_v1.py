@@ -59,12 +59,37 @@ _PRIVATE = re.compile(
     r"model[\s-]+positions?|model[\s-]+calls?|position\s+siz(?:e|ing)|risk\s+(?:allocation|per trade)|(?:our|my)\s+(?:balance|equity|capital)|"
     r"ticket(?:\s+id)?|p\s*&\s*l|realised profit|realized profit|lot\s+size|HALF_PLAN_RISK)\b|"
     r"\b\d+(?:\.\d+)?\s*(?:standard\s+|mini\s+|micro\s+)?lots?\b|"
+    # R2 #13 (decision 109): the owner stays anonymous in public copy.
+    r"\bJim\b|"
     r"\b(?:279805139|279779602)\b", re.I)
 _MONEY = re.compile(r"\b(?:balance|equity|capital|allocation|size|sizing|risk budget|profit|loss)\b.{0,35}"
                     r"(?:[$€£]\s*\d|\d[\d,.]*\s*(?:USD|EUR|dollars|lots|%))", re.I)
-_MODELS = re.compile(r"\b(?:GPT(?:[- .]?\d[\w.-]*)?|ChatGPT|Claude|Fable|Opus|Sonnet|Haiku|Gemini|Codex|Luna|Sol\s*6|Antigravity|Anthropic|OpenAI|"
-                     r"AI[- ](?:run|native|powered|driven)|(?:run|written|generated|operated|powered)\s+by\s+AI|"
-                     r"(?:our|the)\s+(?:AI|artificial intelligence)\s+(?:desk|analysts?|team))\b", re.I)
+# R2 #4 (decision 109, Ops Product 30 Nov 2026): a model or vendor name is refused where it describes
+# us (who wrote, drafted, checked or runs our copy, or "our ... desk"), not as a company in the news:
+# "OpenAI's funding round lifts AI capex expectations" and "Gemini exchange outage" are market news.
+_MODEL_NAME = (r"(?:GPT(?:[- .]?\d[\w.-]*)?|ChatGPT|Claude|Fable|Opus|Sonnet|Haiku|Gemini|Codex|Luna|Antigravity|"
+               r"Anthropic|OpenAI|LLMs?|(?:large\s+)?language\s+models?)")
+_MODELS = re.compile(
+    r"\b(?:AI[- ](?:run|native|powered|driven)|(?:run|written|generated|operated|powered)\s+by\s+AI|"
+    r"(?:our|the)\s+(?:AI|artificial intelligence)\s+(?:desk|analysts?|team)|"
+    # authorship or tooling: "Written by Claude", "Prepared with Codex", "Checked by Haiku"
+    r"(?:written|drafted|authored|composed|ghost-?written|generated|produced|prepared|summari[sz]ed|reviewed|"
+    r"checked|edited|translated|analy[sz]ed|researched|built|assisted)\s+"
+    r"(?:\w+\s+)?(?:by|with|using|via|through|on)\s+(?:an?\s+|the\s+)?" + _MODEL_NAME + r"|"
+    # "Capital Chronicle is powered by Claude" (but "Siri, powered by Gemini" is news)
+    r"(?:we\s+are|we['’]re|this\s+(?:post|page|newsletter|analysis|wrap|note|article|desk)\s+is|"
+    r"Capital\s+Chronicle\s+is|the\s+desk\s+is)\s+(?:\w+\s+)?(?:powered|run|operated|built|driven)\s+"
+    r"(?:\w+\s+)?(?:by|with|on)\s+(?:an?\s+)?" + _MODEL_NAME + r"|"
+    # self-description: "our Claude desk", "Capital Chronicle's GPT analyst", "we use Claude"
+    r"(?:our|my|Capital\s+Chronicle(?:'s|’s)|the\s+desk(?:'s|’s))\s+(?:own\s+|in-house\s+)?" + _MODEL_NAME + r"|"
+    + _MODEL_NAME + r"\s+(?:desk|analysts?|writer|wrote|writes|drafted|drafts|authored)|"
+    r"(?:we|I)\s+(?:use|used|run|ran|rely\s+on|relied\s+on|work\s+with)\s+(?:an?\s+)?" + _MODEL_NAME + r"|"
+    r"(?:per|via|according\s+to)\s+" + _MODEL_NAME + r"|(?:note|notes|message|update)\s+from\s+" + _MODEL_NAME + r"|"
+    # our own tooling identifiers, which only ever describe us
+    r"gpt-\d+(?:\.\d+)*-\w+|Sol\s*6(?:\.\d+)?|(?:Fable|Opus|Sonnet|Haiku)\s+\d+(?:\.\d+)?|Claude\s+(?:Code|Desktop)|"
+    r"codex\s+exec|Antigravity)\b",
+    re.I,
+)
 _X = re.compile(r"(?:https?://(?:www\.)?(?:x|twitter)\.com/|JIM_X_LIST|PRIVATE_X_LIST|X[-_ ]list)", re.I)
 _SECRET = re.compile(r"(?:sk-[A-Za-z0-9]{16,}|access[_ -]?token\s*[:=]|api[_ -]?key\s*[:=]|password\s*[:=])", re.I)
 _NUM = re.compile(r"(?<![\w.])[+−-]?\d+(?:,\d{3})*(?:\.\d+)?%?(?!\w|\.\d)")
@@ -875,12 +900,16 @@ def validate_plan(store, work_item_id, plan):
                 validate_cached_fallback_asset,
             )
             folder_path = Path(packet["output_dir"]) if packet.get("output_dir") else None
+            # R2 #9: a page that ended before entry shows the setup post's pre-close chart through
+            # _closed_plan_chart, not a CC-760 fallback; an earlier text-only capture in the reused
+            # folder does not make it one.
+            ended_before_entry = bool((packet.get("final_status") or {}).get("ended_before_entry_deadline"))
             if (
                 "cached_chart_fallback" in asset
                 or "cached_chart_fallback" in packet
                 or bool(packet.get("cached_chart_fallback"))
                 or run_context_has_cached_fallback(folder_path)
-                or capture_state_is_text_only(folder_path)
+                or (capture_state_is_text_only(folder_path) and not ended_before_entry)
             ):
                 if folder_path is None:
                     raise ValueError("CC760_FALLBACK_BINDING_INVALID")
