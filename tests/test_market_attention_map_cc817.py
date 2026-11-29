@@ -259,7 +259,8 @@ def test_thursday_3_dec_dry_run_renders_weekly_section_and_five_immutable_theme_
             attention.register_theme_page(store, other_revision, output_dir=tmp_path / "pages")
         page_links[theme["theme_id"]] = f"https://capitalchronicle.substack.com/p/{theme['theme_id']}-2026-12-03"
 
-    section = attention.render_weekly_section(public, page_links=page_links, page_decisions=decisions)
+    section = attention.render_weekly_section(public, page_links=page_links, page_decisions=decisions,
+                                              as_of_utc=THU_3_DEC)
     assert section["markdown"].startswith("## The week ahead: what the market is watching")
     assert len(section["top_theme_ids"]) == 5
     assert len(section["other_theme_ids"]) == 2
@@ -316,7 +317,8 @@ def test_changed_theme_makes_new_page_linking_earlier_and_unchanged_theme_makes_
         "fed-boj-usdjpy": "https://capitalchronicle.substack.com/p/fed-boj-usdjpy-dec-6",
         **{tid: prior_pages[tid]["canonical_url"] for tid in prior_pages if tid != "fed-boj-usdjpy"},
     }
-    section = attention.render_weekly_section(second_reg, page_links=links, page_decisions=decisions)
+    section = attention.render_weekly_section(second_reg, page_links=links, page_decisions=decisions,
+                                              as_of_utc=SUN_6_DEC)
     assert "no change since December 3, 2026" in section["markdown"]
     assert "https://capitalchronicle.substack.com/p/fed-boj-usdjpy-dec-6" in section["markdown"]
 
@@ -472,7 +474,7 @@ def test_x1_direct_project_public_register_strips_internal_r_multiple_computed_m
     assert "Historical 1d move: 1.4% median (Capital Chronicle computed)" in page_md
     attention.validate_attention_map_copy(page_md, public_register=public, require_notice=True)
 
-    section = attention.render_weekly_section(public)
+    section = attention.render_weekly_section(public, as_of_utc=THU_3_DEC)
     assert "+0.30R" not in section["markdown"] and "half-normal-day stop" not in section["markdown"]
     attention.validate_attention_map_copy(section["markdown"], public_register=public, require_notice=False)
 

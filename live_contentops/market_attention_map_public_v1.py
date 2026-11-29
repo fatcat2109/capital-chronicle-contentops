@@ -242,9 +242,9 @@ def price_destination(text: str) -> str | None:
         if (match.group("verb").casefold() == "to" and _TRAILING_NUMBER.search(before)
                 and not _FROM_NUMBER.search(before) and not _INDEX_NAME.search(before)):
             continue  # "near 7,072 to 7,087": a range joined by "to", not a destination
-        digits = re.sub(r"[^\d.]", "", match.group("num"))
-        if (not match.group("range") and re.fullmatch(r"\d{4}", digits) and 1990 <= int(digits) <= 2100
-                and not re.search(r"[$€£¥]", match.group("num"))):
+        bare = match.group("num").strip()
+        # Follow-up b: only four bare digits can be a year; "2,050" and "1,985.5" are levels.
+        if not match.group("range") and re.fullmatch(r"\d{4}", bare) and 1990 <= int(bare) <= 2100:
             continue  # a year
         return " ".join(match.group(0).split())
     return None
@@ -287,11 +287,16 @@ def source_label(url: Any) -> str:
     return "source"
 
 
-def require_fresh_register(public_register: Mapping[str, Any], *, as_of_utc: Any = None,
+def require_fresh_register(public_register: Mapping[str, Any], *, as_of_utc: Any,
                            max_age_minutes: int | None = DEFAULT_WEEKLY_MAX_AGE_MINUTES) -> Mapping[str, Any]:
-    """R2 #5: an already-projected register still obeys the cutoff and the age cap."""
+    """R2 #5: an already-projected register still obeys the cutoff and the age cap.
+
+    Follow-up b: a missing clock (the caller's or the register's) is refused, never skipped.
+    """
     if as_of_utc is None:
-        return public_register
+        raise ValueError("ATTENTION_MAP_CLOCK_REQUIRED")
+    if not public_register.get("as_of_utc"):
+        raise ValueError("ATTENTION_MAP_REGISTER_CLOCK_REQUIRED")
     now = utc(as_of_utc)
     reg_as_of = utc(public_register["as_of_utc"])
     if reg_as_of > now:
@@ -302,22 +307,48 @@ def require_fresh_register(public_register: Mapping[str, Any], *, as_of_utc: Any
 
 
 def next_decision_point(theme: Mapping[str, Any], as_of_utc: Any) -> dict[str, Any] | None:
-    """R2 #5: the first decision point not yet in the past (an undated watch condition always counts)."""
+    """R2 #5 and follow-up b: the earliest dated decision point not yet in the past, whatever the input
+    order; an undated watch condition only when no dated point is left."""
     now = utc(as_of_utc)
+    today_et = now.astimezone(ET).date()
+    dated: list[tuple[datetime, dict[str, Any]]] = []
+    undated: list[dict[str, Any]] = []
     for point in theme.get("decision_points") or []:
         if point.get("at_utc"):
-            if utc(point["at_utc"]) < now:
-                continue
+            stamp = utc(point["at_utc"])
+            if stamp >= now:
+                dated.append((stamp, dict(point)))
         elif point.get("scheduled_date"):
-            if date.fromisoformat(point["scheduled_date"]) < now.astimezone(ET).date():
-                continue
-        return dict(point)
-    return None
+            day = date.fromisoformat(point["scheduled_date"])
+            if day >= today_et:
+                # A date-only point counts from the start of its ET day.
+                dated.append((datetime.combine(day, time(), ET).astimezone(timezone.utc), dict(point)))
+        else:
+            undated.append(dict(point))
+    if dated:
+        return min(dated, key=lambda item: (item[0], str(item[1].get("id") or "")))[1]
+    return undated[0] if undated else None
+
+
+_INTERNAL_REGISTER_KEYS = frozenset({"_private_texts", "dropped_themes", "projection_notes"})
+_INTERNAL_THEME_KEYS = frozenset({"active_branch_id", "branch_flipped", "branch_flip_marker"})
+_INTERNAL_BRANCH_KEYS = frozenset({"branch_id", "flipped_at_utc"})
 
 
 def public_register_copy(public_register: Mapping[str, Any]) -> dict[str, Any]:
-    """R2 #7: the register as a public article may hold it, without the private strings."""
-    return {key: value for key, value in public_register.items() if key != "_private_texts"}
+    """R2 #7 and follow-up b: the register as a public article may hold it. No private strings, no
+    dropped-part causes and none of Main's internal branch ids or flip markers (those stay on the
+    internal record and on page records, where the page triggers read them)."""
+    copy = {key: value for key, value in public_register.items() if key not in _INTERNAL_REGISTER_KEYS}
+    copy["themes"] = [
+        {
+            **{key: value for key, value in theme.items() if key not in _INTERNAL_THEME_KEYS},
+            "branches": [{key: value for key, value in branch.items() if key not in _INTERNAL_BRANCH_KEYS}
+                         for branch in theme.get("branches") or []],
+        }
+        for theme in public_register.get("themes") or []
+    ]
+    return copy
 
 
 def _normalize_market(value: Any) -> str | None:
@@ -1291,15 +1322,20 @@ def render_weekly_section(
     page_decisions: list[Mapping[str, Any]] | None = None,
     private_texts: tuple[str, ...] | list[str] = (),
     as_of_utc: Any = None,
+    max_age_minutes: int | None = DEFAULT_WEEKLY_MAX_AGE_MINUTES,
 ) -> dict[str, Any]:
     """Render the Sunday wrap lead section: 'The week ahead: what the market is watching'.
+
+    Follow-up b: ``as_of_utc`` (the wrap's source clock) is required; the register must be
+    fresh against it.
 
     R2 #4 (rule C1): each theme block is checked on its own; a theme that fails any public
     filter is left out and named in ``dropped_themes`` while the rest of the section stands.
     """
     page_links = page_links or {}
     decision_by_id = {d["theme_id"]: d for d in (page_decisions or [])}
-    clock = as_of_utc or public_register["as_of_utc"]
+    require_fresh_register(public_register, as_of_utc=as_of_utc, max_age_minutes=max_age_minutes)
+    clock = as_of_utc
     live_themes = [t for t in public_register["themes"] if t["status"] in LIVE_STATUSES]
     top_five = live_themes[:TOP_THEME_COUNT]
     remaining = live_themes[TOP_THEME_COUNT:]
