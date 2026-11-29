@@ -233,6 +233,89 @@ def morning_map(pack, day):
             "analysis_source": {key: analysis.get(key) for key in ("sha256", "at_utc")}}
 
 
+ATTENTION_INTERNAL_KEY = "_attention_map_internal"
+ATTENTION_INTERNAL_SCHEMA = "contentops.market_wrap_attention_internal.v1"
+ATTENTION_INTERNAL_FILE = "attention_map_internal_v1.json"
+
+
+def _attention_clock(pack):
+    return pack.get("source_pack_as_of_utc") or pack["slot"]["start_utc"]
+
+
+def _attention_register(raw_register, *, clock, max_age_minutes):
+    """Project (or re-check) a register with the cutoff and the age cap (R2 #5)."""
+    from . import market_attention_map_public_v1 as attention_map
+
+    if raw_register.get("schema_version") == attention_map.SCHEMA_VERSION:
+        return attention_map.require_fresh_register(raw_register, as_of_utc=clock, max_age_minutes=max_age_minutes)
+    from . import market_forces_high_interval_v1 as high_interval
+
+    return high_interval.project_live_attention_map(
+        raw_register, as_of_utc=clock, max_age_minutes=max_age_minutes)["public_register"]
+
+
+def _weekly_attention_section(pack):
+    from . import market_attention_map_public_v1 as attention_map
+
+    am_spec = pack["attention_map"]
+    clock = _attention_clock(pack)
+    register = _attention_register(
+        am_spec["register"], clock=clock,
+        max_age_minutes=am_spec.get("max_age_minutes", attention_map.DEFAULT_WEEKLY_MAX_AGE_MINUTES))
+    section = attention_map.render_weekly_section(
+        register,
+        page_links=am_spec.get("page_links"),
+        page_decisions=am_spec.get("page_decisions"),
+        as_of_utc=clock,
+    )
+    return register, section
+
+
+def _daily_updates_register(pack):
+    """R2 #12: the register a daily theme line is checked against, when the pack carries one."""
+    from . import market_attention_map_public_v1 as attention_map
+
+    raw = pack.get("attention_map_updates_register")
+    if not raw:
+        return None
+    return _attention_register(raw, clock=_attention_clock(pack),
+                               max_age_minutes=attention_map.DEFAULT_WEEKLY_MAX_AGE_MINUTES)
+
+
+def _session_pulse(pack, attention_register, *, weekly):
+    from . import market_forces_high_interval_v1 as high_interval
+
+    pulse_spec = pack["session_sync_pulse"]
+    if pulse_spec.get("schema_version") == high_interval.PULSE_SCHEMA_VERSION:
+        pulse_register = (
+            pulse_spec.get("public_register")
+            or pulse_spec.get("register")
+            or attention_register
+            or (pack.get("attention_map") or {}).get("register")
+        )
+        return high_interval.validate_session_sync_pulse(
+            pulse_spec,
+            register_or_public=pulse_register,
+            private_texts=pulse_spec.get("private_texts") or (),
+        )
+    # R4A #3: the Sunday wrap names no session and falls in no window, so it carries no pulse
+    # (it never borrows the "Pre-US Cash Open" heading).
+    default_session = pulse_spec.get("session") or (high_interval.SESSION_PRE_US if not weekly else None)
+    return high_interval.render_session_sync_pulse(
+        pulse_spec["register"],
+        session=default_session,
+        as_of_utc=(
+            pulse_spec.get("as_of_utc")
+            or pack.get("source_pack_as_of_utc")
+            or pack.get("data_cutoff_utc")
+        ),
+        recent_flashes=pulse_spec.get("recent_flashes"),
+        page_links=pulse_spec.get("page_links"),
+        max_themes=pulse_spec.get("max_themes", 3),
+        max_age_minutes=pulse_spec.get("max_age_minutes", high_interval.DEFAULT_MAX_MAP_AGE_MINUTES),
+    )
+
+
 def article_for(pack, manuscript):
     sections = manuscript["sections"]
     choices = source_choices(pack)
@@ -268,27 +351,24 @@ def article_for(pack, manuscript):
     body = []
     attention_section = None
     attention_register = None
+    # R2 #4 / R4A #13 (rule C1): the attention map, its theme updates and the session pulse are
+    # optional inputs. A failure drops that part (or that theme) and is recorded here; the wrap stands.
+    # R2 #7: the private strings stay in this internal record, never in the public article.
+    attention_internal = None
+    if pack.get("attention_map") or pack.get("attention_map_updates") or pack.get("session_sync_pulse"):
+        attention_internal = {"schema_version": ATTENTION_INTERNAL_SCHEMA, "private_texts": [], "gaps": []}
     if weekly and pack.get("attention_map"):
-        from . import market_attention_map_public_v1 as attention_map
-
-        am_spec = pack["attention_map"]
-        raw_register = am_spec["register"]
-        if raw_register.get("schema_version") == attention_map.SCHEMA_VERSION:
-            attention_register = raw_register
-        else:
-            from . import market_forces_high_interval_v1 as high_interval
-
-            attention_register = high_interval.project_live_attention_map(
-                raw_register,
-                as_of_utc=pack.get("source_pack_as_of_utc"),
-                max_age_minutes=am_spec.get("max_age_minutes"),
-            )["public_register"]
-        attention_section = attention_map.render_weekly_section(
-            attention_register,
-            page_links=am_spec.get("page_links"),
-            page_decisions=am_spec.get("page_decisions"),
-        )
-        body.append(attention_section["markdown"])
+        try:
+            attention_register, attention_section = _weekly_attention_section(pack)
+        except ValueError as exc:
+            attention_internal["gaps"].append({"part": "weekly_section", "cause": str(exc)[:240]})
+            attention_register = attention_section = None
+        if attention_section:
+            attention_internal["private_texts"] = list(attention_register.get("_private_texts") or [])
+            attention_internal["gaps"].extend(
+                [{"part": "projection", **row} for row in attention_register.get("dropped_themes") or []]
+                + list(attention_section.get("dropped_themes") or []))
+            body.append(attention_section["markdown"])
     scenario = pack["plans"].get("scenario")
     case_headings = []
     if scenario and scenario.get("scenario_voice") == voice.CONTRACT:
@@ -354,11 +434,15 @@ def article_for(pack, manuscript):
                 for r in rows
                 if r["id"] in source
             ]
+            calendar_dropped = []
             merged = attention_map.merge_weekly_calendar(
-                base_rows, attention_register, start_utc=start_clock, end_utc=end_clock
+                base_rows, attention_register, start_utc=start_clock, end_utc=end_clock,
+                dropped=calendar_dropped,
             )
+            attention_internal["gaps"].extend(calendar_dropped)
             rendered = "\n".join(
-                (f"- {item['time']} — {item['name']}{item['qualifier']} ([official schedule]({item['source_url']}))"
+                (f"- {item['time']} — {item['name']}{item['qualifier']} "
+                 f"([{item.get('source_label') or 'source'}]({item['source_url']}))"
                  if item.get("source_url")
                  else f"- {item['time']} — {item['name']}{item['qualifier']}")
                 for item in merged
@@ -372,44 +456,29 @@ def article_for(pack, manuscript):
     if not weekly and pack.get("attention_map_updates"):
         from . import market_attention_map_public_v1 as attention_map
 
-        updates_md = attention_map.render_daily_wrap_theme_updates(pack["attention_map_updates"])
+        try:
+            updates_register = _daily_updates_register(pack)
+            updates_dropped = []
+            updates_md = attention_map.render_daily_wrap_theme_updates(
+                pack["attention_map_updates"], public_register=updates_register, dropped=updates_dropped)
+            attention_internal["gaps"].extend(updates_dropped)
+            if updates_register is not None:
+                attention_internal["private_texts"] = list(dict.fromkeys(
+                    [*attention_internal["private_texts"], *(updates_register.get("_private_texts") or [])]))
+        except ValueError as exc:
+            attention_internal["gaps"].append({"part": "daily_theme_updates", "cause": str(exc)[:240]})
+            updates_md = ""
         if updates_md:
             body.extend([f"## {attention_map.DAILY_UPDATES_HEADING}", updates_md])
     session_pulse = None
     if pack.get("session_sync_pulse"):
-        from . import market_forces_high_interval_v1 as high_interval
-
-        pulse_spec = pack["session_sync_pulse"]
-        if pulse_spec.get("schema_version") == high_interval.PULSE_SCHEMA_VERSION:
-            pulse_register = (
-                pulse_spec.get("public_register")
-                or pulse_spec.get("register")
-                or attention_register
-                or (pack.get("attention_map") or {}).get("register")
-            )
-            session_pulse = high_interval.validate_session_sync_pulse(
-                pulse_spec,
-                register_or_public=pulse_register,
-                private_texts=pulse_spec.get("private_texts") or (),
-            )
-        else:
-            default_session = (
-                pulse_spec.get("session")
-                or (high_interval.SESSION_PRE_US if not weekly else None)
-            )
-            session_pulse = high_interval.render_session_sync_pulse(
-                pulse_spec["register"],
-                session=default_session,
-                as_of_utc=(
-                    pulse_spec.get("as_of_utc")
-                    or pack.get("source_pack_as_of_utc")
-                    or pack.get("data_cutoff_utc")
-                ),
-                recent_flashes=pulse_spec.get("recent_flashes"),
-                page_links=pulse_spec.get("page_links"),
-                max_themes=pulse_spec.get("max_themes", 3),
-            )
-        body.append(session_pulse["markdown"])
+        try:
+            session_pulse = _session_pulse(pack, attention_register, weekly=weekly)
+        except ValueError as exc:
+            attention_internal["gaps"].append({"part": "session_sync_pulse", "cause": str(exc)[:240]})
+            session_pulse = None
+        if session_pulse:
+            body.append(session_pulse["markdown"])
     if weekly and pack.get("weekly_calls"):
         # The record carries its own notice; the wrap prints the notice once, at its end.
         body.append(pack["weekly_calls"]["text"].replace(PUBLIC_NOTICE + " " + CONFLICTS_NOTICE, "").rstrip())
@@ -434,8 +503,11 @@ def article_for(pack, manuscript):
     if case_headings:
         article["wrap_scenario_headings"] = case_headings
     if attention_section:
+        from . import market_attention_map_public_v1 as attention_map
+
         article["attention_map_top_three"] = attention_section["top_three_lines"]
-        article["attention_map_register"] = attention_register
+        article["attention_map_social_theme_ids"] = attention_section["social_theme_ids"]
+        article["attention_map_register"] = attention_map.public_register_copy(attention_register)
     if session_pulse:
         article["session_sync_pulse"] = {
             key: session_pulse[key]
@@ -445,6 +517,7 @@ def article_for(pack, manuscript):
                 "session_label",
                 "heading",
                 "as_of_utc",
+                "map_as_of_utc",
                 "as_of_et",
                 "theme_ids",
                 "top_lines",
@@ -452,6 +525,9 @@ def article_for(pack, manuscript):
             )
             if key in session_pulse
         }
+    if attention_internal is not None:
+        # Popped by market_wrap_job_v1.stage into attention_map_internal_v1.json before any file is saved.
+        article[ATTENTION_INTERNAL_KEY] = attention_internal
     voice.validate_copy(article["substack_body_markdown"])
     check_publication_copy({"title": title, "body": article["substack_body_markdown"]})
     validate_article(article)
@@ -513,7 +589,7 @@ def chart_for(pack, markets, root):
             "source_sha256": sha256_of(markets), "placement_after": "introduction"}
 
 
-def derivative_payload(article, assets, canonical_url, destination):
+def derivative_payload(article, assets, canonical_url, destination, *, private_texts=None):
     # Frozen earlier wrap packets and callers have one chart.
     if isinstance(assets, dict):
         assets = [assets]
@@ -524,20 +600,32 @@ def derivative_payload(article, assets, canonical_url, destination):
     if article.get("attention_map_register") and article.get("attention_map_top_three"):
         from . import market_attention_map_public_v1 as attention_map
 
-        lead = attention_map.render_short_social_lead(
-            article["attention_map_register"],
-            canonical_url,
-            destination=destination,
-            credit=assets[0]["credit"] if assets and assets[0].get("credit") else "",
-        )
-        lead["media_asset_ids"] = media
-        if destination == "x":
-            lead["posts"] = [
-                {**post, "media_asset_ids": [] if post["order"] else media}
-                for post in lead["posts"]
-            ]
-        validate_payload(article, lead)
-        return lead
+        if private_texts is None:
+            private_texts = (article.get(ATTENTION_INTERNAL_KEY) or {}).get("private_texts") or ()
+        try:
+            lead = attention_map.render_short_social_lead(
+                article["attention_map_register"],
+                canonical_url,
+                destination=destination,
+                credit=assets[0]["credit"] if assets and assets[0].get("credit") else "",
+                private_texts=private_texts,
+                theme_ids=article.get("attention_map_social_theme_ids"),
+            )
+        except ValueError as exc:
+            # A link that is not ours stays a refusal; any other attention-map failure falls back
+            # to the wrap's own summary below (R2 #4, rule C1).
+            if str(exc).startswith(("PREVIEW_HOST", "ATTENTION_MAP_PAGE_LINK")):
+                raise
+            lead = None
+        if lead is not None:
+            lead["media_asset_ids"] = media
+            if destination == "x":
+                lead["posts"] = [
+                    {**post, "media_asset_ids": [] if post["order"] else media}
+                    for post in lead["posts"]
+                ]
+            validate_payload(article, lead)
+            return lead
     notices = PUBLIC_NOTICE + "\n" + CONFLICTS_NOTICE
     cases = article.get("wrap_scenario_headings") or []
     if destination == "x":

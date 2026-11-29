@@ -224,7 +224,8 @@ def test_thursday_3_dec_dry_run_renders_weekly_section_and_five_immutable_theme_
     page_links = {}
     for decision in new_decisions:
         theme = next(t for t in public["themes"] if t["theme_id"] == decision["theme_id"])
-        chart = _tv_asset(tmp_path / theme["theme_id"], theme["lead_market"]) if theme["lead_market"] == "USTEC" else None
+        # R2 #12 (decision 82): every registered theme page carries TradingView's own chart.
+        chart = _tv_asset(tmp_path / theme["theme_id"], theme["lead_market"])
         page = attention.render_theme_page(
             theme,
             as_of_utc=THU_3_DEC,
@@ -244,12 +245,18 @@ def test_thursday_3_dec_dry_run_renders_weekly_section_and_five_immutable_theme_
 
         stored = attention.register_theme_page(store, page, output_dir=tmp_path / "pages")
         assert stored["plan"]["destinations"][0]["substack_delivery_mode"] == "WEB_ONLY"
-        # Re-registering identical page is idempotent; mutating it is refused.
+        # Re-registering identical page is idempotent; a same-day re-draft of the same revision gets
+        # the held page back unchanged (R2 #12), and a different revision under the same id is refused.
         assert attention.register_theme_page(store, page, output_dir=tmp_path / "pages")["page_id"] == page["page_id"]
         mutated = deepcopy(page)
         mutated["native_payload"]["body_markdown"] += "\nEdited."
+        held = attention.register_theme_page(store, mutated, output_dir=tmp_path / "pages")
+        assert held["native_payload"] == page["native_payload"]
+        assert "Edited." not in held["native_payload"]["body_markdown"]
+        other_revision = deepcopy(page)
+        other_revision["revision_fingerprint"] = "0" * 64
         with pytest.raises(ValueError, match="CC817_THEME_PAGE_IMMUTABLE"):
-            attention.register_theme_page(store, mutated, output_dir=tmp_path / "pages")
+            attention.register_theme_page(store, other_revision, output_dir=tmp_path / "pages")
         page_links[theme["theme_id"]] = f"https://capitalchronicle.substack.com/p/{theme['theme_id']}-2026-12-03"
 
     section = attention.render_weekly_section(public, page_links=page_links, page_decisions=decisions)
@@ -275,15 +282,14 @@ def test_changed_theme_makes_new_page_linking_earlier_and_unchanged_theme_makes_
             "canonical_url": f"https://capitalchronicle.substack.com/p/{theme['theme_id']}-dec-3",
             "published_at_utc": THU_3_DEC.isoformat(),
             "revision_fingerprint": page["revision_fingerprint"],
-            "base_case_fingerprint": page["base_case_fingerprint"],
-            "branch_flip_signature": page["branch_flip_signature"],
+            **attention.page_trigger_fields(theme),
         }
 
     # On Sunday 6 Dec: theme 1 base case changes; themes 2..5 are unchanged.
     raw_sun = sample_register(SUN_6_DEC)
     raw_sun["themes"][0]["updated_at_utc"] = SUN_6_DEC.isoformat()
     raw_sun["themes"][0]["branches"][0]["summary"] = "Bank of Japan hawkish shift narrows the rate gap and pulls the yen stronger."
-    raw_sun["themes"][0]["branches"][0]["probability_pct"] = 60
+    raw_sun["themes"][0]["branches"][0]["probability_pct"] = 66
     second_reg = attention.project_public_register(raw_sun, as_of_utc=SUN_6_DEC)
 
     decisions = attention.plan_theme_pages(second_reg, prior_pages=prior_pages, as_of_utc=SUN_6_DEC)
@@ -526,11 +532,19 @@ def test_x1_market_wrap_editorial_normalizes_raw_main_cc807_register_directly(tm
                     },
                     {
                         "branch_id": "alt_export_curbs",
-                        "kind": "alternative",
+                        "kind": "bear",
                         "summary": "Tighter export rules cool semiconductor momentum.",
-                        "probability_pct": 45,
+                        "probability_pct": 30,
                         "probability_source": "capital_chronicle",
                         "invalidation": "Licensing terms stay unchanged.",
+                    },
+                    {
+                        "branch_id": "bull_capex_broadens",
+                        "kind": "bull",
+                        "summary": "Capex upgrades broaden Nasdaq 100 leadership beyond the largest names.",
+                        "probability_pct": 15,
+                        "probability_source": "capital_chronicle",
+                        "invalidation": "Second-tier chipmakers cut guidance.",
                     },
                 ],
                 "computed_metrics": [
@@ -573,35 +587,42 @@ def test_x1_market_wrap_editorial_normalizes_raw_main_cc807_register_directly(tm
     assert "INTERNAL ONLY" not in body and open_pos_canary not in body
     assert "USTEC" not in body
 
-    # B-M1 opt-in & no-lookahead: explicit max_age_minutes still enforces staleness; future map still fails closed.
+    # B-M1 opt-in & no-lookahead: explicit max_age_minutes still enforces staleness; future map still fails
+    # closed. R2 #4 (rule C1): the failing section is left out with its cause and the wrap stands.
     stale_pack = deepcopy(weekly_pack)
     stale_pack["attention_map"]["max_age_minutes"] = 60
-    with pytest.raises(ValueError, match="MARKET_FORCES_LIVE_MAP_STALE"):
-        wrap_editorial.article_for(stale_pack, manuscript)
+    stale_article, _ = wrap_editorial.article_for(stale_pack, manuscript)
+    assert "The week ahead: what the market is watching" not in stale_article["substack_body_markdown"]
+    assert "attention_map_register" not in stale_article
+    assert any(gap["cause"] == "MARKET_FORCES_LIVE_MAP_STALE"
+               for gap in stale_article[wrap_editorial.ATTENTION_INTERNAL_KEY]["gaps"])
 
     future_pack = deepcopy(weekly_pack)
     future_pack["attention_map"]["register"]["as_of_utc"] = (SUN_6_DEC + timedelta(minutes=10)).isoformat()
-    with pytest.raises(ValueError, match="MARKET_FORCES_LIVE_MAP_AFTER_CUTOFF"):
-        wrap_editorial.article_for(future_pack, manuscript)
+    future_article, _ = wrap_editorial.article_for(future_pack, manuscript)
+    assert "The week ahead: what the market is watching" not in future_article["substack_body_markdown"]
+    assert any(gap["cause"] == "MARKET_FORCES_LIVE_MAP_AFTER_CUTOFF"
+               for gap in future_article[wrap_editorial.ATTENTION_INTERNAL_KEY]["gaps"])
 
-    # B-M2: Both project_live_attention_map() and article["attention_map_register"] retain echo canaries
-    # for open_position_impacts and stripped R-multiple computed_metrics.
+    # B-M2 + R2 #7: the projection keeps the echo canaries for open_position_impacts and stripped
+    # R-multiple computed_metrics, but the public article's register carries none of them; they sit
+    # in the internal record that stage() saves to its own file.
     direct_proj = high_interval.project_live_attention_map(
         raw_main_cc807, as_of_utc=SUN_6_DEC, max_age_minutes=None
     )["public_register"]
-    for projected_reg in (direct_proj, article["attention_map_register"]):
-        assert open_pos_canary in projected_reg["_private_texts"]
-        assert r_metric_canary in projected_reg["_private_texts"]
+    assert "_private_texts" not in article["attention_map_register"]
+    assert open_pos_canary not in json.dumps(article["attention_map_register"])
+    internal_private = article[wrap_editorial.ATTENTION_INTERNAL_KEY]["private_texts"]
+    for private_list in (direct_proj["_private_texts"], internal_private):
+        assert open_pos_canary in private_list
+        assert r_metric_canary in private_list
+    for kwargs in ({"public_register": direct_proj},
+                   {"public_register": article["attention_map_register"], "private_texts": internal_private}):
         with pytest.raises(ValueError, match="PLAN_ANALYSIS_PRIVATE_X_LIST_FORBIDDEN"):
-            attention.validate_attention_map_copy(
-                open_pos_canary, public_register=projected_reg, require_notice=False
-            )
+            attention.validate_attention_map_copy(open_pos_canary, require_notice=False, **kwargs)
         with pytest.raises(ValueError):
             attention.validate_attention_map_copy(
-                f"Nasdaq 100 (NQ futures) sees {r_metric_canary}.",
-                public_register=projected_reg,
-                require_notice=False,
-            )
+                f"Nasdaq 100 (NQ futures) sees {r_metric_canary}.", require_notice=False, **kwargs)
 
     social = wrap_editorial.derivative_payload(
         article, [], "https://capitalchronicle.substack.com/p/weekend-wrap-2026-12-06", "x"

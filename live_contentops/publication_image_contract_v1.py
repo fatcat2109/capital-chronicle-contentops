@@ -595,6 +595,17 @@ def _validate_article_card(article, asset, folder, now):
     return binding
 
 
+def _page_ended_before_entry(store, intent):
+    """R2 #9: the held plan page's own final status says it ended before its entry deadline."""
+    getter = getattr(store, "get_outbox_message", None)
+    held = getter(str(intent.get("plan_analysis_page") or "")) if getter else None
+    try:
+        packet = json.loads(held["payload"]) if held else {}
+    except (TypeError, ValueError, KeyError):
+        return False
+    return bool((packet.get("final_status") or {}).get("ended_before_entry_deadline"))
+
+
 def validate_write(coordinator, intent, destination):
     """Check actual transport-selected media, once, for every fresh post type."""
     if coordinator._clock() < EFFECTIVE_FROM:
@@ -773,7 +784,9 @@ def validate_write(coordinator, intent, destination):
                 or "cached_chart_fallback" in article
                 or bool(article.get("cached_chart_fallback"))
             )
-            if not cached_fallback_present and intent.get("plan_analysis_page") and intent.get("output_dir"):
+            if (not cached_fallback_present and intent.get("plan_analysis_page") and intent.get("output_dir")
+                    and not _page_ended_before_entry(coordinator.store, intent)):
+                # R2 #9: an ended-before-entry page shows its pre-close setup chart, not a CC-760 fallback.
                 from .cc760_tv_chart_fallback_v1 import capture_state_is_text_only
                 cached_fallback_present = capture_state_is_text_only(Path(intent["output_dir"]))
             if cached_fallback_present:

@@ -115,6 +115,7 @@ _PRIVATE_TEXT = re.compile(
     r"entry level|model[\s-]+positions?|model[\s-]+calls?|position siz(?:e|ing)|account (?:id|number|balance|equity)|"
     r"portfolio (?:positions?|results?|returns?)|our (?:positions?|holdings?)|"
     r"p\s*&\s*l|lot\s+sizes?)\b|"
+    r"\bJim\b|"  # R2 #13 (decision 109): the owner stays anonymous in public copy
     r"(?<![\w.])(?:\d+(?:\.\d+)?|one|two|three|four|five|six|seven|eight|nine|ten|half\s+a|a\s+single)\s*"
     r"(?:standard\s+|mini\s+|micro\s+)?lots?\b|"
     r"(?<!\w)[+-]?\d+(?:\.\d+)?\s*r\b|(?<![\w.])(?:279805139|279779602)(?!\w)", re.I
