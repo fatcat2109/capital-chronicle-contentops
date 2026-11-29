@@ -793,10 +793,33 @@ def _read_desk_projection_tables(
     return rows, reviews, dispatches, reconciliations, readiness
 
 
+def _desk_is_non_regular_or_reparse(entry: os.stat_result) -> bool:
+    reparse_attr = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return (not stat.S_ISREG(entry.st_mode)) or bool(
+        getattr(entry, "st_file_attributes", 0) & reparse_attr
+    )
+
+
+def _desk_validate_store_entry(store_path: str | Path, *, label: str = "database") -> None:
+    raw_path = Path(store_path)
+    try:
+        entry = raw_path.lstat()
+    except (FileNotFoundError, OSError, ValueError):
+        return
+    if _desk_is_non_regular_or_reparse(entry):
+        raise sqlite3.OperationalError(
+            f"SQLITE_HEADER_INVALID: non-regular {label} entry: {raw_path}"
+        )
+
+
 def _desk_is_hot_rollback_journal(journal_path: Path) -> tuple[bool, int, bool]:
-    if not journal_path.is_file():
+    try:
+        entry = journal_path.lstat()
+    except (OSError, ValueError):
         return False, 0, False
-    size = journal_path.stat().st_size
+    if _desk_is_non_regular_or_reparse(entry):
+        return True, 0, True
+    size = entry.st_size
     if size <= 0:
         return True, 0, False
     with journal_path.open("rb") as fh:
@@ -805,6 +828,18 @@ def _desk_is_hot_rollback_journal(journal_path: Path) -> tuple[bool, int, bool]:
     # byte (or truncated <28 B non-empty journal) indicates an active hot rollback journal.
     is_zeroed_persist = size >= 28 and len(head) == 28 and head == (b"\x00" * 28)
     return True, size, not is_zeroed_persist
+
+
+def _desk_inspect_sidecar_file(sidecar_path: Path) -> tuple[bool, int]:
+    try:
+        entry = sidecar_path.lstat()
+    except (OSError, ValueError):
+        return False, 0
+    if _desk_is_non_regular_or_reparse(entry):
+        raise sqlite3.OperationalError(
+            f"SQLITE_HEADER_INVALID: non-regular sidecar entry: {sidecar_path}"
+        )
+    return True, entry.st_size
 
 
 def _desk_file_sha256(path: Path) -> str:
@@ -816,9 +851,8 @@ def _desk_file_sha256(path: Path) -> str:
 
 
 def _desk_optional_wal_sha256(wal_path: Path) -> str | None:
-    if not wal_path.is_file():
-        return None
-    if wal_path.stat().st_size <= 0:
+    wal_exists, wal_bytes = _desk_inspect_sidecar_file(wal_path)
+    if not wal_exists or wal_bytes <= 0:
         return None
     return _desk_file_sha256(wal_path)
 
@@ -834,7 +868,8 @@ def _desk_copy_file_with_sha256(src: Path, dst: Path) -> str:
 
 def _desk_stat_sig(db_path: Path, wal_path: Path) -> tuple[int, int, tuple[int, int] | None]:
     db_st = db_path.stat()
-    if wal_path.is_file():
+    wal_exists, _ = _desk_inspect_sidecar_file(wal_path)
+    if wal_exists:
         wal_st = wal_path.stat()
         wal_sig: tuple[int, int] | None = (wal_st.st_size, wal_st.st_mtime_ns)
     else:
@@ -854,6 +889,35 @@ def _desk_configure_readonly_connection(
         conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
 
 
+def _open_desk_oversized_live_wal_ro(
+    resolved: Path,
+    *,
+    db_bytes: int,
+    wal_bytes: int,
+    zero_write: bool = False,
+) -> sqlite3.Connection:
+    """Explicit opt-in non-zero-write live WAL reader for oversized active WAL stores."""
+    if zero_write:
+        raise sqlite3.OperationalError(
+            f"SQLITE_ACTIVE_WAL_SNAPSHOT_LIMIT_EXCEEDED: {resolved} "
+            f"(zero_write=True forbids live shared-memory WAL open)"
+        )
+    warnings.warn(
+        f"LIVE_ACTIVE_WAL_SHARED_MEMORY_READ: opening oversized active WAL read-only "
+        f"({resolved}, db={db_bytes} B, wal={wal_bytes} B)",
+        RuntimeWarning,
+        stacklevel=3,
+    )
+    uri = resolved.as_uri() + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None, cached_statements=0)
+    try:
+        _desk_configure_readonly_connection(conn, busy_timeout_ms=5000)
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
 def _acquire_desk_readonly_sqlite_fallback(
     store_path: str | Path,
     *,
@@ -861,6 +925,7 @@ def _acquire_desk_readonly_sqlite_fallback(
     allow_oversized_live_wal: bool = False,
     snapshot_retries: int = _DESK_SQLITE_SNAPSHOT_RETRIES,
 ) -> tuple[sqlite3.Connection, tempfile.TemporaryDirectory[str] | None]:
+    _desk_validate_store_entry(store_path)
     resolved = Path(store_path).resolve(strict=False)
     if not resolved.is_file():
         raise sqlite3.OperationalError(f"SQLITE_DATABASE_MISSING: {resolved}")
@@ -884,7 +949,9 @@ def _acquire_desk_readonly_sqlite_fallback(
         )
 
     wal_path = _desk_sidecar_path(resolved, "-wal")
-    wal_bytes = wal_path.stat().st_size if wal_path.is_file() else 0
+    shm_path = _desk_sidecar_path(resolved, "-shm")
+    _, wal_bytes = _desk_inspect_sidecar_file(wal_path)
+    _desk_inspect_sidecar_file(shm_path)
 
     # Rollback (0101 / empty) or Clean WAL (0202 with wal_bytes == 0): open via
     # RFC-3986 URI ?mode=ro&immutable=1 for zero disk copy and zero sidecar creation.
@@ -895,6 +962,7 @@ def _acquire_desk_readonly_sqlite_fallback(
         try:
             _desk_configure_readonly_connection(conn)
             post_sig = _desk_stat_sig(resolved, wal_path)
+            _desk_inspect_sidecar_file(shm_path)
             _, post_journal_bytes, hot_after = _desk_is_hot_rollback_journal(journal_path)
         except Exception:
             conn.close()
@@ -908,7 +976,7 @@ def _acquire_desk_readonly_sqlite_fallback(
                 f"{journal_path} ({post_journal_bytes} bytes)"
             )
         db_bytes = resolved.stat().st_size
-        wal_bytes = wal_path.stat().st_size if wal_path.is_file() else 0
+        _, wal_bytes = _desk_inspect_sidecar_file(wal_path)
 
     # Active WAL (or concurrent write race): snapshot (db, -wal) ONLY (never -shm)
     # into a private TemporaryDirectory with double-SHA-256 verification.
@@ -921,13 +989,15 @@ def _acquire_desk_readonly_sqlite_fallback(
                     f"SQLITE_HOT_JOURNAL_ACTIVE (SQLITE_HOT_ROLLBACK_JOURNAL_PRESENT): "
                     f"{journal_path} ({j_bytes} bytes)"
                 )
+            _desk_inspect_sidecar_file(shm_path)
             td = tempfile.TemporaryDirectory(prefix="cc_desk_sqlite_ro_")
             try:
                 pre_db_sha = _desk_file_sha256(resolved)
                 pre_wal_sha = _desk_optional_wal_sha256(wal_path)
                 snap_db = Path(td.name) / resolved.name
                 copied_db_sha = _desk_copy_file_with_sha256(resolved, snap_db)
-                if wal_path.is_file() and wal_path.stat().st_size > 0:
+                wal_exists_now, wal_bytes_now = _desk_inspect_sidecar_file(wal_path)
+                if wal_exists_now and wal_bytes_now > 0:
                     copied_wal_sha: str | None = _desk_copy_file_with_sha256(
                         wal_path, _desk_sidecar_path(snap_db, "-wal")
                     )
@@ -940,6 +1010,7 @@ def _acquire_desk_readonly_sqlite_fallback(
                         f"SQLITE_HOT_JOURNAL_ACTIVE (SQLITE_HOT_ROLLBACK_JOURNAL_PRESENT): "
                         f"{journal_path} ({j_after_bytes} bytes)"
                     )
+                _desk_inspect_sidecar_file(shm_path)
                 post_db_sha = _desk_file_sha256(resolved)
                 post_wal_sha = _desk_optional_wal_sha256(wal_path)
             except sqlite3.OperationalError:
@@ -978,20 +1049,12 @@ def _acquire_desk_readonly_sqlite_fallback(
             f"({db_bytes + wal_bytes} B > max_snapshot_bytes={max_snapshot_bytes})"
         )
 
-    warnings.warn(
-        f"LIVE_ACTIVE_WAL_SHARED_MEMORY_READ: opening oversized active WAL read-only "
-        f"({resolved}, db={db_bytes} B, wal={wal_bytes} B)",
-        RuntimeWarning,
-        stacklevel=2,
-    )
-    uri = resolved.as_uri() + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None, cached_statements=0)
-    try:
-        _desk_configure_readonly_connection(conn, busy_timeout_ms=5000)
-    except Exception:
-        conn.close()
-        raise
-    return conn, None
+    return _open_desk_oversized_live_wal_ro(
+        resolved,
+        db_bytes=db_bytes,
+        wal_bytes=wal_bytes,
+        zero_write=False,
+    ), None
 
 
 @contextmanager
@@ -1035,6 +1098,7 @@ def _open_desk_readonly_sqlite(
     Every yielded connection runs inside an explicit ``BEGIN DEFERRED`` read
     transaction so multi-table reads observe one consistent snapshot.
     """
+    _desk_validate_store_entry(store_path)
     if use_shared_helper:
         try:
             from live_contentops.sqlite_readonly_v1 import open_readonly_sqlite as _shared_open
@@ -1058,6 +1122,99 @@ def _open_desk_readonly_sqlite(
         snapshot_retries=snapshot_retries,
     ) as conn:
         yield conn
+
+
+def _desk_canonical_store_key(path: str | Path) -> str:
+    return os.path.normcase(os.path.normpath(str(Path(path).resolve(strict=False))))
+
+
+def _desk_same_sqlite_store(primary: str | Path, secondary: str | Path) -> bool:
+    p1 = Path(primary)
+    p2 = Path(secondary)
+    try:
+        if os.path.samefile(p1, p2):
+            return True
+    except OSError:
+        pass
+    return _desk_canonical_store_key(p1) == _desk_canonical_store_key(p2)
+
+
+class _ReadOnlyDeskLearningStore:
+    """Read-only learning store adapter backed by an already-open read-only SQLite snapshot."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+
+    @contextmanager
+    def get_read_only_connection(self):
+        # Keep the outer read-only snapshot connection and read transaction open across calls.
+        yield self._conn
+
+    def get_active_learning_policy(self) -> dict[str, object] | None:
+        row = self._conn.execute(
+            "SELECT * FROM learning_policy_versions WHERE status='ACTIVE'"
+            " ORDER BY created_at_utc DESC, policy_version DESC LIMIT 1"
+        ).fetchone()
+        return dict(row) if row else None
+
+    def list_performance_observations(
+        self,
+        *,
+        dispatch_id: str | None = None,
+        collection_status: str | None = None,
+    ) -> list[dict[str, object]]:
+        query = "SELECT * FROM performance_observations"
+        clauses: list[str] = []
+        params: list[object] = []
+        if dispatch_id is not None:
+            clauses.append("dispatch_id=?")
+            params.append(dispatch_id)
+        if collection_status is not None:
+            clauses.append("collection_status=?")
+            params.append(collection_status)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY scheduled_for_utc, observation_id"
+        return [dict(r) for r in self._conn.execute(query, params).fetchall()]
+
+
+def _desk_sqlite_tables(conn: sqlite3.Connection) -> set[str]:
+    return {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    }
+
+
+def _desk_invoke_learning_context(conn: sqlite3.Connection, learning_context_fn):
+    tables = _desk_sqlite_tables(conn)
+    required = {"learning_policy_versions", "performance_observations", "outbox_messages"}
+    if not required.issubset(tables):
+        return learning_context_fn(None)
+    return learning_context_fn(_ReadOnlyDeskLearningStore(conn))
+
+
+def _desk_read_separate_learning_context(
+    published_store_path: str | Path | None,
+    learning_context_fn,
+):
+    if not published_store_path:
+        return learning_context_fn(None)
+    raw_path = Path(published_store_path)
+    try:
+        entry = raw_path.lstat()
+    except FileNotFoundError:
+        return learning_context_fn(None)
+    if _desk_is_non_regular_or_reparse(entry):
+        raise sqlite3.OperationalError(
+            f"SQLITE_HEADER_INVALID: non-regular published memory store: {raw_path}"
+        )
+    sec_cap = _desk_snapshot_cap(raw_path)
+    with _open_desk_readonly_sqlite(
+        raw_path,
+        max_snapshot_bytes=sec_cap,
+        allow_oversized_live_wal=False,
+    ) as sec_conn:
+        return _desk_invoke_learning_context(sec_conn, learning_context_fn)
 
 
 def main(argv=None):
@@ -1285,20 +1442,35 @@ def main(argv=None):
         return 0
     if args.command == "desk":
         from live_contentops.capital_chronicle_report_editorial_workspace_v1 import report_workspace_projection
+        from live_contentops.native_newsroom_learning_v1 import learning_context
         profile = json.loads(args.profile.read_bytes())
         # Read-only projection; no migrations, background owner or production binding.
-        snapshot_cap = _desk_snapshot_cap(profile["store_path"])
+        primary_store_path = profile["store_path"]
+        published_store_path = profile.get("published_memory_store")
+        if published_store_path:
+            _desk_validate_store_entry(published_store_path, label="published memory store")
+        snapshot_cap = _desk_snapshot_cap(primary_store_path)
+        same_store = bool(published_store_path) and _desk_same_sqlite_store(
+            primary_store_path, published_store_path
+        )
         with _open_desk_readonly_sqlite(
-            profile["store_path"],
+            primary_store_path,
             max_snapshot_bytes=snapshot_cap,
             allow_oversized_live_wal=False,
         ) as conn:
             rows, reviews, dispatches, reconciliations, readiness = _read_desk_projection_tables(conn)
+            current_learning = (
+                _desk_invoke_learning_context(conn, learning_context)
+                if same_store
+                else None
+            )
+        if not same_store:
+            current_learning = _desk_read_separate_learning_context(
+                published_store_path, learning_context
+            )
         projection = report_workspace_projection(rows, review_records=reviews, dispatches=dispatches,
             reconciliations=reconciliations, readiness=readiness)
-        from live_contentops.native_newsroom_learning_v1 import learning_context
-        projection["audience_learning"]["current"] = learning_context(
-            ContentOpsDurableStore(profile["published_memory_store"], auto_migrate=False))
+        projection["audience_learning"]["current"] = current_learning
         root = Path(profile["editorial_output_root"]) / "desk"
         root.mkdir(parents=True, exist_ok=True)
         (root / "workspace.json").write_bytes(canonical_bytes(projection))

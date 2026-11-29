@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+import gc
 import hashlib
 import importlib.util
 import json
@@ -982,3 +983,546 @@ def test_cc1057_l1_standalone_sunset_predicate_agrees_with_binding_wrapper_at_bo
     assert editorial.claude_sunset_active(earlier, env={}) is False
     assert editorial.claude_sunset_active(None, env={}) is False
     assert editorial.assert_new_editorial_agent_allowed("claude", now=earlier, env={}) == "claude"
+
+
+# ---------------------------------------------------------------------------
+# CC-1121 Charter A5: Real unpatched desk CLI learning_context zero-write proofs
+# ---------------------------------------------------------------------------
+
+
+def _dir_fingerprint_with_mtime(directory: Path) -> dict[str, tuple[int, int, str]]:
+    snap: dict[str, tuple[int, int, str]] = {}
+    for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+        if entry.is_file():
+            raw = entry.read_bytes()
+            st = entry.stat()
+            snap[entry.name] = (len(raw), st.st_mtime_ns, hashlib.sha256(raw).hexdigest())
+    return snap
+
+
+def _build_durable_learning_fixture(
+    stage_dir: Path,
+    target_dir: Path,
+    *,
+    name: str,
+    mode: str,
+    policy_version: str,
+    obs_id: str,
+    collected_at_utc: str,
+    sample_count: int,
+) -> Path:
+    """Create a real ContentOpsDurableStore DB in either active-WAL-no-shm or clean 0101 rollback mode."""
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    stage_db = stage_dir / name
+
+    store = ContentOpsDurableStore(stage_db)
+    work_id = f"wi-{obs_id}"
+    msg_id = f"msg-{obs_id}"
+    dispatch_id = f"dispatch-{obs_id}"
+    store.create_work_item(
+        story_id=work_id,
+        work_item_id=work_id,
+        title="CC-1121 controlled learning fixture",
+        target_surface="CONTENTOPS_EDITORIAL_ONLY",
+    )
+    store.register_outbox_message(
+        message_id=msg_id,
+        work_item_id=work_id,
+        destination="substack",
+        payload=json.dumps({"headline": "Controlled CC-1121 fixture"}),
+        status="DISPATCHED",
+    )
+    store.register_platform_dispatch(
+        dispatch_id=dispatch_id,
+        message_id=msg_id,
+        platform="substack",
+        status="CONFIRMED",
+        public_object_id=f"post-{obs_id}",
+    )
+    # ContentOpsDurableStore holds reference cycles via authorizer/UDF callbacks until GC.
+    del store
+    gc.collect()
+
+    policy_payload = {
+        "provenance": "LEARNED",
+        "timing": {},
+        "content": {"recommendations": [f"Prefer crisp lead ({policy_version})"]},
+        "seo": {"recommendations": [f"Preserve exact ticker ({policy_version})"]},
+        "package": {"by_destination": {"substack": {"recommendations": ["Lead with primary print"]}}},
+    }
+    policy_payload_json = json.dumps(policy_payload, sort_keys=True)
+    policy_row = (
+        policy_version,
+        None,
+        "2026-11-28T12:00:00Z",
+        "ACTIVE",
+        "HOLD",
+        sample_count,
+        0.82,
+        "qualified_engagement_v1",
+        json.dumps([obs_id]),
+        "cc1121-window",
+        "[]",
+        "{}",
+        None,
+        "CONTROLLED_CC1121_ACTIVE_POLICY",
+        policy_payload_json,
+        sha256_of([policy_version, policy_payload_json]),
+    )
+    obs_row = (
+        obs_id,
+        "performance_observation_v1",
+        dispatch_id,
+        work_id,
+        "substack",
+        f"post-{obs_id}",
+        None,
+        "24h",
+        "2026-11-28T18:00:00Z",
+        collected_at_utc,
+        "v1",
+        "COLLECTED",
+        json.dumps({"total_views": 420}),
+        json.dumps({"total_views": "AVAILABLE"}),
+        "CONTROLLED_CC1121",
+        sha256_of([obs_id, collected_at_utc]),
+        1,
+    )
+
+    if mode == "active_wal_no_shm":
+        conn = sqlite3.connect(str(stage_db), isolation_level=None)
+        try:
+            assert conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            conn.execute("PRAGMA wal_autocheckpoint=0")
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO learning_policy_versions (
+                    policy_version, parent_policy_version, created_at_utc, status, decision,
+                    sample_count, confidence, formula_version, observation_ids_json,
+                    evaluation_window, accepted_changes_json, bounded_delta_json,
+                    rollback_reference, decision_reason, policy_payload_json, policy_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                policy_row,
+            )
+            conn.execute(
+                """
+                INSERT INTO performance_observations (
+                    observation_id, schema_version, dispatch_id, work_item_id, platform,
+                    public_object_id, public_object_url_hash, observation_window,
+                    scheduled_for_utc, collected_at_utc, collector_capability_version,
+                    collection_status, metrics_native_json, metric_availability_json,
+                    source_identity, observation_hash, learning_eligible
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                obs_row,
+            )
+            conn.execute("COMMIT")
+            stage_wal = stage_db.with_name(stage_db.name + "-wal")
+            assert stage_wal.is_file() and stage_wal.stat().st_size > 0
+            target_db = target_dir / name
+            target_wal = target_db.with_name(target_db.name + "-wal")
+            shutil.copyfile(stage_db, target_db)
+            shutil.copyfile(stage_wal, target_wal)
+        finally:
+            conn.close()
+        target_shm = target_db.with_name(target_db.name + "-shm")
+        assert target_db.read_bytes()[18:20] == b"\x02\x02"
+        assert target_wal.is_file() and target_wal.stat().st_size > 0
+        assert not target_shm.exists()
+        return target_db
+
+    if mode == "rollback_0101":
+        conn = sqlite3.connect(str(stage_db), isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                """
+                INSERT INTO learning_policy_versions (
+                    policy_version, parent_policy_version, created_at_utc, status, decision,
+                    sample_count, confidence, formula_version, observation_ids_json,
+                    evaluation_window, accepted_changes_json, bounded_delta_json,
+                    rollback_reference, decision_reason, policy_payload_json, policy_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                policy_row,
+            )
+            conn.execute(
+                """
+                INSERT INTO performance_observations (
+                    observation_id, schema_version, dispatch_id, work_item_id, platform,
+                    public_object_id, public_object_url_hash, observation_window,
+                    scheduled_for_utc, collected_at_utc, collector_capability_version,
+                    collection_status, metrics_native_json, metric_availability_json,
+                    source_identity, observation_hash, learning_eligible
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                obs_row,
+            )
+            conn.execute("COMMIT")
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            assert conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0].lower() == "delete"
+        finally:
+            conn.close()
+        target_db = target_dir / name
+        shutil.copyfile(stage_db, target_db)
+        assert target_db.read_bytes()[18:20] == b"\x01\x01"
+        assert sorted(p.name for p in target_dir.iterdir()) == [name]
+        return target_db
+
+    raise ValueError(f"Unsupported mode: {mode}")
+
+
+def test_cc1121_desk_cli_separate_stores_committed_wal_no_shm_unpatched_learning(
+    tmp_path, monkeypatch, capsys
+):
+    """Fixture 1 (CC-1121): Separate primary & secondary DBs, committed WAL + no -shm, learning_context UNPATCHED."""
+    cli = _load_editorial_cli("run_native_desktop_editorial_cc1121_sep_wal")
+    monkeypatch.setattr(cli.subprocess, "run", lambda *_args, **_kwargs: types.SimpleNamespace(returncode=0))
+
+    primary_dir = tmp_path / "primary_wal"
+    secondary_dir = tmp_path / "secondary_wal"
+    primary_db = _build_durable_learning_fixture(
+        tmp_path / "stage_primary",
+        primary_dir,
+        name="primary.sqlite3",
+        mode="active_wal_no_shm",
+        policy_version="pol-primary-not-used",
+        obs_id="obs-primary-1",
+        collected_at_utc="2026-11-28T10:00:00Z",
+        sample_count=2,
+    )
+    secondary_db = _build_durable_learning_fixture(
+        tmp_path / "stage_secondary",
+        secondary_dir,
+        name="published.sqlite3",
+        mode="active_wal_no_shm",
+        policy_version="pol-secondary-wal-v1",
+        obs_id="obs-secondary-wal-1",
+        collected_at_utc="2026-11-28T18:30:00Z",
+        sample_count=7,
+    )
+
+    before_primary = _dir_fingerprint_with_mtime(primary_dir)
+    before_secondary = _dir_fingerprint_with_mtime(secondary_dir)
+
+    out_root = tmp_path / "out_sep_wal"
+    profile_path = tmp_path / "profile_sep_wal.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "store_path": str(primary_db),
+                "published_memory_store": str(secondary_db),
+                "editorial_output_root": str(out_root),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cli.main(["desk", "--profile", str(profile_path)])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out["mode"] == "OFFLINE_READ_ONLY_OWNER_REVIEW"
+
+    ws = json.loads((out_root / "desk" / "workspace.json").read_text(encoding="utf-8"))
+    current = ws["audience_learning"]["current"]
+    assert current["policy"]["policy_version"] == "pol-secondary-wal-v1"
+    assert current["policy"]["decision"] == "HOLD"
+    assert current["policy"]["sample_count"] == 7
+    assert current["policy"]["policy_created_at_utc"] == "2026-11-28T12:00:00Z"
+    assert current["policy"]["latest_collected_at_utc"] == "2026-11-28T18:30:00Z"
+    assert current["observation_counts"] == {"COLLECTED": 1}
+
+    assert _dir_fingerprint_with_mtime(primary_dir) == before_primary
+    assert _dir_fingerprint_with_mtime(secondary_dir) == before_secondary
+    assert not primary_db.with_name(primary_db.name + "-shm").exists()
+    assert not secondary_db.with_name(secondary_db.name + "-shm").exists()
+
+
+def test_cc1121_desk_cli_same_store_active_wal_no_shm_reuses_snapshot_unpatched(
+    tmp_path, monkeypatch, capsys
+):
+    """Fixture 2 (CC-1121): Same active-WAL DB for both paths (canonical match), reuses 1 snapshot, UNPATCHED."""
+    cli = _load_editorial_cli("run_native_desktop_editorial_cc1121_same_wal")
+    monkeypatch.setattr(cli.subprocess, "run", lambda *_args, **_kwargs: types.SimpleNamespace(returncode=0))
+
+    store_dir = tmp_path / "same_wal"
+    db_path = _build_durable_learning_fixture(
+        tmp_path / "stage_same",
+        store_dir,
+        name="shared.sqlite3",
+        mode="active_wal_no_shm",
+        policy_version="pol-same-wal-v2",
+        obs_id="obs-same-wal-1",
+        collected_at_utc="2026-11-28T19:15:00Z",
+        sample_count=9,
+    )
+    before = _dir_fingerprint_with_mtime(store_dir)
+
+    orig_open = cli._open_desk_readonly_sqlite
+    open_calls: list[str] = []
+
+    @contextmanager
+    def _counting_open(store_path, **kwargs):
+        open_calls.append(str(store_path))
+        with orig_open(store_path, **kwargs) as conn:
+            yield conn
+
+    monkeypatch.setattr(cli, "_open_desk_readonly_sqlite", _counting_open)
+
+    # Use an unnormalized equivalent path ('.' segment + POSIX slashes) to prove canonical path reuse.
+    alt_same_path = (db_path.parent / "." / db_path.name).as_posix()
+    out_root = tmp_path / "out_same_wal"
+    profile_path = tmp_path / "profile_same_wal.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "store_path": str(db_path),
+                "published_memory_store": alt_same_path,
+                "editorial_output_root": str(out_root),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cli.main(["desk", "--profile", str(profile_path)])
+    assert rc == 0
+    _ = capsys.readouterr()
+    assert len(open_calls) == 1
+
+    ws = json.loads((out_root / "desk" / "workspace.json").read_text(encoding="utf-8"))
+    current = ws["audience_learning"]["current"]
+    assert current["policy"]["policy_version"] == "pol-same-wal-v2"
+    assert current["policy"]["sample_count"] == 9
+    assert current["policy"]["latest_collected_at_utc"] == "2026-11-28T19:15:00Z"
+    assert current["observation_counts"] == {"COLLECTED": 1}
+
+    assert _dir_fingerprint_with_mtime(store_dir) == before
+    assert not db_path.with_name(db_path.name + "-shm").exists()
+
+
+@pytest.mark.parametrize("separate_stores", [False, True])
+def test_cc1121_desk_cli_clean_0101_rollback_db_preserves_0101_header_unpatched(
+    tmp_path, monkeypatch, capsys, separate_stores
+):
+    """Fixture 3 (CC-1121): Clean 0101 rollback DB keeps exact 0101 header (never 0202) and zero writes."""
+    cli = _load_editorial_cli("run_native_desktop_editorial_cc1121_0101")
+    monkeypatch.setattr(cli.subprocess, "run", lambda *_args, **_kwargs: types.SimpleNamespace(returncode=0))
+
+    primary_dir = tmp_path / f"primary_0101_{separate_stores}"
+    primary_db = _build_durable_learning_fixture(
+        tmp_path / f"stage_p0101_{separate_stores}",
+        primary_dir,
+        name="primary_0101.sqlite3",
+        mode="rollback_0101",
+        policy_version="pol-0101-primary",
+        obs_id="obs-0101-p",
+        collected_at_utc="2026-11-28T15:00:00Z",
+        sample_count=4,
+    )
+    if separate_stores:
+        secondary_dir = tmp_path / "secondary_0101"
+        secondary_db = _build_durable_learning_fixture(
+            tmp_path / "stage_s0101",
+            secondary_dir,
+            name="secondary_0101.sqlite3",
+            mode="rollback_0101",
+            policy_version="pol-0101-secondary",
+            obs_id="obs-0101-s",
+            collected_at_utc="2026-11-28T16:45:00Z",
+            sample_count=5,
+        )
+        expected_policy = "pol-0101-secondary"
+        expected_count = 5
+        expected_collected = "2026-11-28T16:45:00Z"
+        before_secondary = _dir_fingerprint_with_mtime(secondary_dir)
+    else:
+        secondary_dir = primary_dir
+        secondary_db = primary_db
+        expected_policy = "pol-0101-primary"
+        expected_count = 4
+        expected_collected = "2026-11-28T15:00:00Z"
+        before_secondary = None
+
+    before_primary = _dir_fingerprint_with_mtime(primary_dir)
+
+    out_root = tmp_path / f"out_0101_{separate_stores}"
+    profile_path = tmp_path / f"profile_0101_{separate_stores}.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "store_path": str(primary_db),
+                "published_memory_store": str(secondary_db),
+                "editorial_output_root": str(out_root),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cli.main(["desk", "--profile", str(profile_path)])
+    assert rc == 0
+    _ = capsys.readouterr()
+
+    ws = json.loads((out_root / "desk" / "workspace.json").read_text(encoding="utf-8"))
+    current = ws["audience_learning"]["current"]
+    assert current["policy"]["policy_version"] == expected_policy
+    assert current["policy"]["sample_count"] == expected_count
+    assert current["policy"]["latest_collected_at_utc"] == expected_collected
+    assert current["observation_counts"] == {"COLLECTED": 1}
+
+    assert primary_db.read_bytes()[18:20] == b"\x01\x01"
+    assert secondary_db.read_bytes()[18:20] == b"\x01\x01"
+    assert _dir_fingerprint_with_mtime(primary_dir) == before_primary
+    if before_secondary is not None:
+        assert _dir_fingerprint_with_mtime(secondary_dir) == before_secondary
+
+
+def test_cc1121_desk_cli_absent_secondary_store_creates_no_file_unpatched(
+    tmp_path, monkeypatch, capsys
+):
+    """Fixture 4 (CC-1121): Separate, initially absent published_memory_store returns UNAVAILABLE with ZERO file creation."""
+    cli = _load_editorial_cli("run_native_desktop_editorial_cc1121_absent_sec")
+    monkeypatch.setattr(cli.subprocess, "run", lambda *_args, **_kwargs: types.SimpleNamespace(returncode=0))
+
+    primary_dir = tmp_path / "primary_for_absent"
+    primary_db = _build_durable_learning_fixture(
+        tmp_path / "stage_primary_absent",
+        primary_dir,
+        name="primary.sqlite3",
+        mode="rollback_0101",
+        policy_version="pol-primary-only",
+        obs_id="obs-primary-only",
+        collected_at_utc="2026-11-28T11:00:00Z",
+        sample_count=3,
+    )
+    absent_dir = tmp_path / "absent_sec_dir"
+    absent_dir.mkdir(parents=True)
+    absent_db = absent_dir / "never_created_published.sqlite3"
+    assert not absent_db.exists()
+
+    before_primary = _dir_fingerprint_with_mtime(primary_dir)
+    before_absent_dir = _dir_fingerprint_with_mtime(absent_dir)
+
+    out_root = tmp_path / "out_absent_sec"
+    profile_path = tmp_path / "profile_absent_sec.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "store_path": str(primary_db),
+                "published_memory_store": str(absent_db),
+                "editorial_output_root": str(out_root),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    rc = cli.main(["desk", "--profile", str(profile_path)])
+    assert rc == 0
+    _ = capsys.readouterr()
+
+    assert not absent_db.exists()
+    assert sorted(p.name for p in absent_dir.iterdir()) == []
+    assert _dir_fingerprint_with_mtime(absent_dir) == before_absent_dir
+    assert _dir_fingerprint_with_mtime(primary_dir) == before_primary
+
+    ws = json.loads((out_root / "desk" / "workspace.json").read_text(encoding="utf-8"))
+    current = ws["audience_learning"]["current"]
+    assert current["policy"]["decision"] == "UNAVAILABLE"
+    assert current["policy"]["policy_version"] is None
+    assert current["policy"]["sample_count"] == 0
+    assert current["observation_counts"] == {}
+    assert current["feedback"] == []
+    assert current["follow_up_briefs"] == []
+
+
+def test_cc1121_desk_cli_secondary_hot_journal_and_sidecar_junction_fail_closed_zero_write(
+    tmp_path, monkeypatch
+):
+    """Secondary publication-history store enforces hot -journal and sidecar junction/reparse guards with 0 writes."""
+    cli = _load_editorial_cli("run_native_desktop_editorial_cc1121_sec_guards")
+    real_subprocess_run = cli.subprocess.run
+    monkeypatch.setattr(cli.subprocess, "run", lambda *_args, **_kwargs: types.SimpleNamespace(returncode=0))
+
+    primary_dir = tmp_path / "primary_guard"
+    primary_db = _build_durable_learning_fixture(
+        tmp_path / "stage_primary_guard",
+        primary_dir,
+        name="primary.sqlite3",
+        mode="rollback_0101",
+        policy_version="pol-primary-guard",
+        obs_id="obs-primary-guard",
+        collected_at_utc="2026-11-28T11:00:00Z",
+        sample_count=1,
+    )
+    secondary_dir = tmp_path / "secondary_guard"
+    secondary_db = _build_durable_learning_fixture(
+        tmp_path / "stage_secondary_guard",
+        secondary_dir,
+        name="secondary.sqlite3",
+        mode="rollback_0101",
+        policy_version="pol-secondary-guard",
+        obs_id="obs-secondary-guard",
+        collected_at_utc="2026-11-28T11:30:00Z",
+        sample_count=2,
+    )
+
+    # 1. Hot rollback -journal on secondary store MUST fail closed with 0 writes.
+    hot_journal = secondary_db.with_name(secondary_db.name + "-journal")
+    hot_journal.write_bytes(b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7" + b"\x00" * 504)
+    before_primary = _dir_fingerprint_with_mtime(primary_dir)
+    before_secondary = _dir_fingerprint_with_mtime(secondary_dir)
+
+    profile_path = tmp_path / "profile_sec_hot.json"
+    profile_path.write_text(
+        json.dumps(
+            {
+                "store_path": str(primary_db),
+                "published_memory_store": str(secondary_db),
+                "editorial_output_root": str(tmp_path / "out_sec_hot"),
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(
+        sqlite3.OperationalError,
+        match=r"SQLITE_HOT_JOURNAL_ACTIVE|SQLITE_HOT_ROLLBACK_JOURNAL_PRESENT",
+    ):
+        cli.main(["desk", "--profile", str(profile_path)])
+    assert _dir_fingerprint_with_mtime(primary_dir) == before_primary
+    assert _dir_fingerprint_with_mtime(secondary_dir) == before_secondary
+    hot_journal.unlink()
+
+    # 2. Non-regular directory / Windows junction at each sidecar position (-journal, -wal, -shm)
+    # MUST fail closed in BOTH standalone fallback and default desk CLI with 0 writes.
+    decoy_target = tmp_path / "junction_decoy_target"
+    decoy_target.mkdir()
+    for suffix in ("-journal", "-wal", "-shm"):
+        sidecar = secondary_db.with_name(secondary_db.name + suffix)
+        if sys.platform == "win32":
+            real_subprocess_run(
+                ["cmd", "/c", "mklink", "/J", str(sidecar), str(decoy_target)],
+                check=True,
+                capture_output=True,
+            )
+        else:
+            sidecar.mkdir()
+        assert sidecar.lstat() is not None
+        try:
+            with pytest.raises(
+                sqlite3.OperationalError,
+                match=r"SQLITE_HOT_JOURNAL_ACTIVE|SQLITE_HOT_ROLLBACK_JOURNAL_PRESENT|SQLITE_HEADER_INVALID",
+            ):
+                with cli._open_desk_readonly_sqlite(secondary_db, use_shared_helper=False):
+                    pytest.fail(f"Standalone fallback must refuse non-regular {suffix} sidecar")
+            with pytest.raises(
+                sqlite3.OperationalError,
+                match=r"SQLITE_HOT_JOURNAL_ACTIVE|SQLITE_HOT_ROLLBACK_JOURNAL_PRESENT|SQLITE_HEADER_INVALID",
+            ):
+                cli.main(["desk", "--profile", str(profile_path)])
+        finally:
+            sidecar.rmdir()
+    assert secondary_db.read_bytes()[18:20] == b"\x01\x01"
+    assert _dir_fingerprint_with_mtime(primary_dir) == before_primary
