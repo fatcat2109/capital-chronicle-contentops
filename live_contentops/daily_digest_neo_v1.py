@@ -657,7 +657,9 @@ def render_digest_task_xml(
         '    <Hidden>true</Hidden>\n'
         '    <RunOnlyIfIdle>false</RunOnlyIfIdle>\n'
         '    <WakeToRun>false</WakeToRun>\n'
-        '    <ExecutionTimeLimit>PT40M</ExecutionTimeLimit>\n'
+        # R1 P2-4 (30 Nov 2026): a catch-up day runs two passes, each with up to 25 minutes
+        # of email-stats polling; 40 minutes killed pass 2. 75 minutes fits both passes.
+        '    <ExecutionTimeLimit>PT75M</ExecutionTimeLimit>\n'
         '    <Priority>7</Priority>\n'
         '    <UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine>\n'
         '  </Settings>\n'

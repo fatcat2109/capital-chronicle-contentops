@@ -37,11 +37,16 @@ $specs = @(
         key = 'XFeed'
         task_name = 'CapitalChronicle_ContentOps_X_List_Feed'
         xml_path = Join-Path $xmlDir 'CapitalChronicle_ContentOps_X_List_Feed_Keepalive_CC711.xml'
+        triggers = 2
+        logon_trigger = $true
     },
     [pscustomobject]@{
         key = 'NeoHealth'
         task_name = 'CapitalChronicle_ContentOps_BrowserOS_Neo_Health'
         xml_path = Join-Path $xmlDir 'CapitalChronicle_ContentOps_BrowserOS_Neo_Health_CC711.xml'
+        # R4B #4 (30 Nov 2026): no sign-in trigger; HKCU Run starts Neo (one window).
+        triggers = 1
+        logon_trigger = $false
     }
 )
 
@@ -94,6 +99,10 @@ foreach ($spec in $specs) {
     if ($enabled -ne 'false') { throw "CC711_XML_ENABLED_MUST_BE_FALSE: $enabled" }
     if ($multi -ne 'IgnoreNew') { throw "CC711_XML_MULTIPLE_INSTANCES_MISMATCH: $multi" }
     if ($interval -ne 'PT15M') { throw "CC711_XML_INTERVAL_MISMATCH: $interval" }
+    $priority = ($doc.SelectSingleNode('/t:Task/t:Settings/t:Priority', $ns)).InnerText.Trim()
+    if ($priority -ne '5') { throw "CC711_XML_PRIORITY_MISMATCH: $priority" }
+    $hasLogon = $null -ne $doc.SelectSingleNode('/t:Task/t:Triggers/t:LogonTrigger', $ns)
+    if ($hasLogon -ne [bool]$spec.logon_trigger) { throw "CC711_XML_LOGON_TRIGGER_MISMATCH: $hasLogon" }
 
     # Read-only in-memory Task Scheduler COM XML parser check on the committed disabled template.
     $comSvc = New-Object -ComObject 'Schedule.Service'
@@ -102,7 +111,7 @@ foreach ($spec in $specs) {
     if ($comDef.Settings.Enabled) { throw "CC711_COM_XML_ENABLED_MUST_BE_FALSE" }
     if ($comDef.Principal.UserId -ne 'JP') { throw "CC711_COM_XML_USERID_MISMATCH: $($comDef.Principal.UserId)" }
     if ($comDef.Principal.LogonType -ne 3) { throw "CC711_COM_XML_LOGONTYPE_MISMATCH: $($comDef.Principal.LogonType)" }
-    if ($comDef.Triggers.Count -lt 2) { throw "CC711_COM_XML_TRIGGERS_MISSING: $($comDef.Triggers.Count)" }
+    if ($comDef.Triggers.Count -ne $spec.triggers) { throw "CC711_COM_XML_TRIGGERS_MISMATCH: $($comDef.Triggers.Count)" }
 
     $existingState = Get-ExistingTaskEnabledState -TaskName $spec.task_name
     if ($preserveEnabled -and (-not $isDryRun) -and ($null -ne $existingState.probe_error)) {

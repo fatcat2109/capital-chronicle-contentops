@@ -1390,6 +1390,24 @@ def recover_browseros_neo(
                 "reason": "BROWSEROS_DOWN_DRY_RUN",
             }
 
+        # R4B #4 (30 Nov 2026): the probe above takes up to ~26 s. If Neo started meanwhile
+        # (sign-in, or Jim), a second chrome.exe would hand off and open a second window
+        # (decision 63). Re-check the BrowserClaw processes just before the start.
+        recheck = (process_probe or _default_neo_process_probe)()
+        if recheck is None:
+            return {
+                **base,
+                "action": "HOLD_PROCESS_PROBE_UNPROVEN",
+                "health": health,
+                "reason": "BROWSEROS_PROCESS_RECHECK_UNPROVEN_FAIL_CLOSED",
+            }
+        if recheck:
+            return {
+                **base,
+                "action": "HOLD_NEO_STARTED_DURING_PROBE",
+                "health": health,
+                "reason": "BROWSEROS_PROCESS_APPEARED_BEFORE_START_NO_SECOND_WINDOW",
+            }
         spawn_fn = spawner or _default_spawn_detached
         pid = spawn_fn(command, exe.parent)
         return {
@@ -1432,6 +1450,8 @@ def render_task_scheduler_xml(
     start_boundary: str = DEFAULT_TASK_START_BOUNDARY,
     enabled: bool = False,
     execution_time_limit: str = "PT5M",
+    priority: int = 5,
+    logon_trigger: bool = True,
 ) -> str:
     """Render a deterministic Windows Task Scheduler v1.3 XML template (UTF-8, LF-only).
 
@@ -1439,8 +1459,22 @@ def render_task_scheduler_xml(
     and Windows Task Scheduler's COM ``NewTask(0).XmlText`` parser accept it without encoding
     switch errors (H1). Defaults strictly to ``enabled=False``, ``user_id='JP'``,
     ``logon_type='InteractiveToken'``, ``repeat_interval='PT15M'``, and ``IgnoreNew``.
+
+    R4B #1 (30 Nov 2026): ``priority`` defaults to 5, the Normal band. At 7 the runner and
+    the bot Chrome it starts inherited BelowNormal CPU, Low I/O and memory priority 2, so
+    Windows slowed and trimmed them first under load. R4B #4: ``logon_trigger=False`` drops
+    the 2-minute sign-in trigger (the Neo health task: HKCU Run already starts Neo).
     """
     enabled_text = "true" if enabled else "false"
+    if not isinstance(priority, int) or not 0 <= priority <= 10:
+        raise ValueError("TASK_PRIORITY_INVALID:" + str(priority))
+    logon_lines = [
+        "    <LogonTrigger>",
+        "      <Enabled>true</Enabled>",
+        "      <Delay>PT2M</Delay>",
+        f"      <UserId>{_escape_xml(user_id)}</UserId>",
+        "    </LogonTrigger>",
+    ] if logon_trigger else []
     lines = [
         '<?xml version="1.0"?>',
         f'<Task version="1.3" xmlns="{TASK_XML_NS}">',
@@ -1449,11 +1483,7 @@ def render_task_scheduler_xml(
         f"    <URI>\\{_escape_xml(task_name)}</URI>",
         "  </RegistrationInfo>",
         "  <Triggers>",
-        "    <LogonTrigger>",
-        "      <Enabled>true</Enabled>",
-        "      <Delay>PT2M</Delay>",
-        f"      <UserId>{_escape_xml(user_id)}</UserId>",
-        "    </LogonTrigger>",
+        *logon_lines,
         "    <TimeTrigger>",
         "      <Repetition>",
         f"        <Interval>{_escape_xml(repeat_interval)}</Interval>",
@@ -1489,7 +1519,7 @@ def render_task_scheduler_xml(
         "    <RunOnlyIfIdle>false</RunOnlyIfIdle>",
         "    <WakeToRun>false</WakeToRun>",
         f"    <ExecutionTimeLimit>{_escape_xml(execution_time_limit)}</ExecutionTimeLimit>",
-        "    <Priority>7</Priority>",
+        f"    <Priority>{priority}</Priority>",
         "    <UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine>",
         "  </Settings>",
         '  <Actions Context="Author">',
@@ -1541,13 +1571,15 @@ def render_neo_health_keepalive_xml(
         description=(
             "CC-711 / CC-694: OS-lock-guarded PT15M BrowserOS Neo CDP + MCP SSE health and "
             "cold-start-only recovery check (tolerates browseros-neo v0.0.88 blank SSE priming "
-            "frames; never kills active Chrome if CDP responds). Disabled until Ops installs."
+            "frames; never kills active Chrome if CDP responds). No sign-in trigger: HKCU Run "
+            "starts Neo at sign-in (one window, decision 63). Disabled until Ops installs."
         ),
         command=str(pythonw),
         arguments=f'-B "{script}" neo-health --apply',
         working_directory=str(repo_root),
         user_id=user_id,
         enabled=enabled,
+        logon_trigger=False,
     )
 
 
@@ -1559,8 +1591,16 @@ def validate_task_scheduler_xml(
     expected_logon_type: str = DEFAULT_TASK_LOGON_TYPE,
     expected_interval: str = DEFAULT_TASK_REPEAT_INTERVAL,
     require_disabled: bool = True,
+    expect_logon_trigger: bool | None = None,
+    expected_priority: str = "5",
 ) -> dict[str, Any]:
-    """Parse and fail-closed validate a Windows Task Scheduler XML template."""
+    """Parse and fail-closed validate a Windows Task Scheduler XML template.
+
+    ``expect_logon_trigger`` defaults by task: the X-list keepalive keeps its sign-in
+    trigger; the Neo health task must have none (R4B #4: a second Neo window at sign-in).
+    """
+    if expect_logon_trigger is None:
+        expect_logon_trigger = expected_task_name != NEO_HEALTH_TASK_NAME
     first_line = (xml_text.splitlines()[0] if xml_text else "").strip().lower()
     root = ET.fromstring(xml_text)
     ns = {"t": TASK_XML_NS}
@@ -1576,6 +1616,8 @@ def validate_task_scheduler_xml(
     multi_policy = _text("t:Settings/t:MultipleInstancesPolicy")
     interval = _text("t:Triggers/t:TimeTrigger/t:Repetition/t:Interval")
     logon_delay = _text("t:Triggers/t:LogonTrigger/t:Delay")
+    has_logon_trigger = root.find("t:Triggers/t:LogonTrigger", ns) is not None
+    priority = _text("t:Settings/t:Priority")
     command = _text("t:Actions/t:Exec/t:Command")
     arguments = _text("t:Actions/t:Exec/t:Arguments")
 
@@ -1594,8 +1636,12 @@ def validate_task_scheduler_xml(
         errors.append(f"MULTIPLE_INSTANCES_NOT_IGNORENEW:{multi_policy}")
     if interval != expected_interval:
         errors.append(f"REPEAT_INTERVAL_MISMATCH:{interval}")
-    if not logon_delay:
+    if expect_logon_trigger and not logon_delay:
         errors.append("LOGON_TRIGGER_MISSING")
+    if not expect_logon_trigger and has_logon_trigger:
+        errors.append("LOGON_TRIGGER_FORBIDDEN")
+    if priority != expected_priority:
+        errors.append(f"PRIORITY_MISMATCH:{priority}")
     if not command or not arguments:
         errors.append("EXEC_ACTION_INCOMPLETE")
 
@@ -1611,6 +1657,8 @@ def validate_task_scheduler_xml(
         "multiple_instances_policy": multi_policy,
         "repeat_interval": interval,
         "logon_delay": logon_delay,
+        "logon_trigger": has_logon_trigger,
+        "priority": priority,
         "command": command,
         "arguments": arguments,
     }

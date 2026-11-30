@@ -20,8 +20,11 @@ Reconciliation contract:
 - Expired derivative ``READY`` rows (``dispatch is None``): retires to ``DERIVATIVE_EXPIRED_STALE_NO_WRITE``.
 - Dead-parent / late ``UNKNOWN_WRITE`` polling targets (``O56/O58/O60/O61``): settles outbox row to
   ``PLAN_POST_SETTLED`` (and late link parent to ``SETTLED``) while preserving ``platform_dispatches.status == 'UNKNOWN_WRITE'``.
-- ``CC603_PREPARED`` backfill rows (9 rows): left untouched and reported by default; retired to
-  ``SETTLED`` only when explicit ``--retire-cc603-backfill`` is supplied with ``--apply``.
+- ``CC603_PREPARED`` backfill rows (9 rows): always left untouched and reported. They are owed
+  results of published calls (decision 106: every posted call gets its result); the former
+  option that settled them was removed on 30 Nov 2026 (R3 #1).
+- A parent counts as dead only when its status says so AND none of its public copies is
+  confirmed (R3 #2): ``SUPERSEDED_NOT_POSTED``/``STALE_NOT_POSTED`` are wrong for posted calls.
 """
 from __future__ import annotations
 
@@ -77,6 +80,38 @@ DEAD_PARENT_STATUSES = frozenset({
     "STALE_NOT_POSTED",
     SETTLED_POST,
 })
+
+
+def _parent_has_confirmed_copy_conn(conn: sqlite3.Connection, parent_message_id: str) -> bool:
+    """R3 #2 (30 Nov 2026): a public copy of this parent is confirmed or has a public identity."""
+    if not parent_message_id:
+        return False
+    row = conn.execute(
+        """
+        SELECT 1
+        FROM platform_dispatches d
+        JOIN outbox_messages o ON o.message_id = d.message_id
+        WHERE o.work_item_id = ?
+          AND o.message_id <> ?
+          AND o.destination NOT LIKE 'internal:%'
+          AND (
+              d.status = 'DISPATCH_CONFIRMED'
+              OR d.public_object_id IS NOT NULL
+              OR d.public_object_url IS NOT NULL
+          )
+        LIMIT 1
+        """,
+        (parent_message_id, parent_message_id),
+    ).fetchone()
+    return row is not None
+
+
+def _is_dead_parent_conn(conn: sqlite3.Connection, parent_message_id: str, parent_status: Any) -> bool:
+    """A parent is dead only when its status says so and none of its copies went out."""
+    return (
+        str(parent_status or "") in DEAD_PARENT_STATUSES
+        and not _parent_has_confirmed_copy_conn(conn, str(parent_message_id or ""))
+    )
 SUBSTACK_READBACK_GATED_DISPATCH_STATUSES = frozenset({
     ATTEMPT_STARTED,
     UNKNOWN_WRITE,
@@ -667,7 +702,9 @@ def _derivative_is_stale_ro(
                 return True, "PUBLICATION_WINDOW_EXPIRED"
             return False, None
 
-    if parent_row is not None and str(parent_row.get("status") or "") in DEAD_PARENT_STATUSES:
+    if parent_row is not None and _is_dead_parent_conn(
+        conn, str(message.get("work_item_id") or ""), parent_row.get("status")
+    ):
         return True, f"DEAD_PARENT_STATUS:{parent_row['status']}"
 
     work_item_id = str(intent.get("work_item_id") or "")
@@ -778,7 +815,6 @@ def audit_preunpause_outbox(
     *,
     now: datetime,
     published_images_path: Optional[Path] = None,
-    retire_cc603_backfill: bool = False,
     production_store: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Perform a strictly read-only indexed audit of all pre-unpause outbox targets."""
@@ -940,7 +976,7 @@ def audit_preunpause_outbox(
             if status == NATIVE_NEO_PENDING or dispatch_status == NATIVE_NEO_PENDING:
                 if (
                     parent_row is not None
-                    and str(parent_row.get("status") or "") in DEAD_PARENT_STATUSES
+                    and _is_dead_parent_conn(conn, str(msg["work_item_id"]), parent_row.get("status"))
                     and not msg["public_object_id"]
                     and not msg["public_object_url"]
                 ):
@@ -1092,13 +1128,9 @@ def audit_preunpause_outbox(
                         "kind": payload.get("kind"),
                         "plan_id": payload.get("plan_id"),
                         "symbol": payload.get("symbol"),
-                        "eligible_for_apply": bool(retire_cc603_backfill),
-                        "target_outbox_status": SETTLED_POST if retire_cc603_backfill else None,
-                        "action": (
-                            "RETIRE_CC603_BACKFILL_EXPLICIT_POLICY"
-                            if retire_cc603_backfill
-                            else "LEAVE_UNTOUCHED_DEFAULT_POLICY"
-                        ),
+                        "eligible_for_apply": False,
+                        "target_outbox_status": None,
+                        "action": "LEAVE_UNTOUCHED_OWED_RESULT_DECISION_106",
                     }
                 )
 
@@ -1137,7 +1169,7 @@ def audit_preunpause_outbox(
             polling_reason: Optional[str] = None
             settle_parent_link = False
             if platform in POLLING_UNKNOWN_WRITE_DESTINATIONS:
-                if is_plan_status_post and parent_status in DEAD_PARENT_STATUSES:
+                if is_plan_status_post and _is_dead_parent_conn(conn, work_item_id, parent_status):
                     polling_reason = f"DEAD_PARENT_UNKNOWN_WRITE_POLL_TARGET:{parent_status}"
                 elif is_plan_analysis_link:
                     ref_clock = _parse_utc(row["parent_created_at"]) or _parse_utc(row["created_at"])
@@ -1198,7 +1230,6 @@ def audit_preunpause_outbox(
             "schema_version": SCHEMA_VERSION,
             "db_path": str(effective_db_path),
             "now_utc": now.isoformat().replace("+00:00", "Z"),
-            "retire_cc603_backfill_flag": bool(retire_cc603_backfill),
             "counts": {
                 "subgroup_a_expired_substack_plan_pages": len(subgroup_a),
                 "active_substack_plan_pages_preserved": len(active_substack_plan_pages),
@@ -1295,30 +1326,6 @@ def _parent_has_blocking_sibling_dispatch_conn(
     return False
 
 
-def _work_item_has_active_child_dispatches_conn(conn: sqlite3.Connection, work_item_id: str) -> bool:
-    row = conn.execute(
-        """
-        SELECT 1
-        FROM platform_dispatches d
-        JOIN outbox_messages o ON o.message_id = d.message_id
-        WHERE o.work_item_id = ?
-          AND (
-              d.status IN ('DISPATCH_CONFIRMED', 'DISPATCH_ATTEMPT_STARTED', 'UNKNOWN_WRITE', 'NATIVE_NEO_TOOL_PENDING')
-              OR d.public_object_id IS NOT NULL
-              OR d.public_object_url IS NOT NULL
-          )
-        LIMIT 1
-        """,
-        (work_item_id,),
-    ).fetchone()
-    return row is not None
-
-
-def _work_item_has_active_child_dispatches(store: ContentOpsDurableStore, work_item_id: str) -> bool:
-    with store.get_read_only_connection() as conn:
-        return _work_item_has_active_child_dispatches_conn(conn, work_item_id)
-
-
 def _tx_set_outbox_status(conn: sqlite3.Connection, message_id: str, status: str) -> None:
     row = conn.execute(
         "SELECT 1 FROM outbox_messages WHERE message_id=?", (message_id,)
@@ -1381,7 +1388,6 @@ def apply_preunpause_reconciliation(
     allow_copied_state_clock_override: bool = False,
     control_dir: Optional[Path] = None,
     published_images_path: Optional[Path] = None,
-    retire_cc603_backfill: bool = False,
     extra_lock_paths: Sequence[Path] = (),
     production_store: Optional[Path] = None,
     check_live_processes: Optional[bool] = None,
@@ -1438,7 +1444,6 @@ def apply_preunpause_reconciliation(
         effective_db_path,
         now=expiry_now,
         published_images_path=published_images_path,
-        retire_cc603_backfill=retire_cc603_backfill,
         production_store=production_store,
     )
     if not interlocks["ok"]:
@@ -1465,8 +1470,6 @@ def apply_preunpause_reconciliation(
         "subgroup_d_settled": [],
         "expired_derivative_ready_retired": [],
         "dead_parent_unknown_writes_settled": [],
-        "cc603_backfill_retired": [],
-        "cc603_backfill_skipped_active_child": [],
     }
 
     conn = store.get_connection()
@@ -1688,7 +1691,7 @@ def apply_preunpause_reconciliation(
             if (
                 cur_outbox is None
                 or cur_parent is None
-                or str(cur_parent["status"]) not in DEAD_PARENT_STATUSES
+                or not _is_dead_parent_conn(conn, wid, cur_parent["status"])
                 or (
                     str(cur_outbox["status"]) != NATIVE_NEO_PENDING
                     and (cur_disp is None or str(cur_disp["status"]) != NATIVE_NEO_PENDING)
@@ -1785,7 +1788,7 @@ def apply_preunpause_reconciliation(
                 ref_clock = _plan_analysis_link_ref_clock(conn, cur_parent, cur_outbox)
                 if ref_clock is None or (tx_expiry_now - ref_clock).total_seconds() <= LATE_LINK_HOURS * 3600:
                     continue
-            elif cur_parent is None or str(cur_parent["status"]) not in DEAD_PARENT_STATUSES:
+            elif cur_parent is None or not _is_dead_parent_conn(conn, wid, cur_parent["status"]):
                 continue
             _tx_set_outbox_status(conn, mid, SETTLED_COPY)
             parent_settled = False
@@ -1834,43 +1837,6 @@ def apply_preunpause_reconciliation(
                 }
             )
 
-        # 6. Optional explicit --retire-cc603-backfill policy flag (default: untouched).
-        if retire_cc603_backfill:
-            for item in audit["cc603_backfill_prepared"]:
-                mid = item["message_id"]
-                wid = item["work_item_id"]
-                cur_outbox = _get_outbox_row(conn, mid)
-                if cur_outbox is None or str(cur_outbox["status"]) != "CC603_PREPARED":
-                    continue
-                if _work_item_has_active_child_dispatches_conn(conn, wid):
-                    mutations["cc603_backfill_skipped_active_child"].append(
-                        {"message_id": mid, "work_item_id": wid, "reason": "ACTIVE_CHILD_DISPATCH_EXISTS"}
-                    )
-                    continue
-                _tx_set_outbox_status(conn, mid, SETTLED_POST)
-                _tx_register_incident(
-                    conn,
-                    incident_id="incident_preunpause_cc603_" + _sha256(mid)[:24],
-                    work_item_id=wid,
-                    severity="RECOVERY_AUDIT",
-                    description=_canonical_json(
-                        {
-                            "tool": "reconcile_preunpause_outbox_v1",
-                            "category": "CC603_BACKFILL_EXPLICIT_RETIREMENT",
-                            "policy_flag": "--retire-cc603-backfill",
-                            "message_id": mid,
-                            "work_item_id": wid,
-                            "previous_status": "CC603_PREPARED",
-                            "new_status": SETTLED_POST,
-                            "public_write_performed": False,
-                        }
-                    ),
-                    created_at=created_at,
-                )
-                mutations["cc603_backfill_retired"].append(
-                    {"message_id": mid, "work_item_id": wid, "outbox_status": SETTLED_POST}
-                )
-
         conn.execute("COMMIT")
     except Exception:
         try:
@@ -1886,7 +1852,6 @@ def apply_preunpause_reconciliation(
         effective_db_path,
         now=post_audit_now,
         published_images_path=published_images_path,
-        retire_cc603_backfill=retire_cc603_backfill,
         production_store=production_store,
     )
     return (
@@ -1960,11 +1925,6 @@ def build_parser() -> argparse.ArgumentParser:
             "only (always refused when targeting the live production store)."
         ),
     )
-    parser.add_argument(
-        "--retire-cc603-backfill",
-        action="store_true",
-        help="Explicit policy flag: also retire CC603_PREPARED backfill rows (default: leave untouched and report).",
-    )
     return parser
 
 
@@ -2011,7 +1971,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             db_path,
             now=now,
             published_images_path=args.published_images,
-            retire_cc603_backfill=bool(args.retire_cc603_backfill),
         )
         payload = {
             "status": "DRY_RUN_OK",
@@ -2030,7 +1989,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         allow_copied_state_clock_override=bool(args.allow_copied_state_clock_override),
         control_dir=args.control_dir,
         published_images_path=args.published_images,
-        retire_cc603_backfill=bool(args.retire_cc603_backfill),
     )
     print(json.dumps(result, indent=2, sort_keys=True))
     return rc

@@ -13,7 +13,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +42,56 @@ from live_contentops.cc711_xfeed_neo_keepalive_v1 import (  # noqa: E402
     status_x_list_feed,
 )
 
+# R4B #2 (30 Nov 2026): the task runs under pythonw, which discards stdout, and this CLI
+# always exited 0, so a launch (with its PID) or a hold repeating every 15 minutes left
+# no trace. Each x-feed / neo-health result is kept as one JSON line in a small rolling
+# log next to its lock (newest last, at most LOG_KEEP_LINES lines), and a HOLD_* or
+# BLOCKED_* result exits EXIT_HELD so Task Scheduler's LastTaskResult shows it.
+X_FEED_KEEPALIVE_LOG = DEFAULT_X_FEED_KEEPALIVE_LOCK.with_name("keepalive_cc711_v1.log")
+NEO_KEEPALIVE_LOG = DEFAULT_NEO_KEEPALIVE_LOCK.with_name("neo_keepalive_cc711_v1.log")
+LOG_KEEP_LINES = 1000
+EXIT_HELD = 3
+_LOG_FIELDS = ("checked_at_utc", "action", "reason", "dry_run", "launched", "would_launch", "pid",
+               "runner_alive", "chrome_kill_performed")
+
+
+def record_result(path: Path, command: str, result: dict, *, keep_lines: int = LOG_KEEP_LINES) -> bool:
+    """Append one compact JSON line and keep only the newest ``keep_lines``; never raises."""
+    path = Path(path)
+    if "_pytest" in sys.modules and path in {X_FEED_KEEPALIVE_LOG, NEO_KEEPALIVE_LOG}:
+        return False  # a test never writes the live logs
+    row = {"recorded_at_utc": datetime.now(timezone.utc).isoformat(), "command": command,
+           **{key: result.get(key) for key in _LOG_FIELDS if key in result}}
+    health = result.get("health")
+    if isinstance(health, dict) and health.get("state"):
+        row["health_state"] = health.get("state")
+    cdp = result.get("cdp")
+    if isinstance(cdp, dict) and cdp.get("state"):
+        row["cdp_state"] = cdp.get("state")
+    line = json.dumps(row, ensure_ascii=True, sort_keys=True, default=str)
+    temporary = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            kept = path.read_text(encoding="utf-8").splitlines()[-(keep_lines - 1):] if keep_lines > 1 else []
+        except FileNotFoundError:
+            kept = []
+        temporary.write_text("\n".join([*kept, line]) + "\n", encoding="utf-8")
+        os.replace(temporary, path)
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+
+
+def exit_code_for(result: dict) -> int:
+    action = str(result.get("action") or "")
+    return EXIT_HELD if action.startswith(("HOLD_", "BLOCKED_")) else 0
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -54,6 +107,7 @@ def main(argv: list[str] | None = None) -> int:
     p_xfeed.add_argument("--feed-path", type=Path, default=DEFAULT_X_FEED_JSON)
     p_xfeed.add_argument("--repo-root", type=Path, default=DEFAULT_REPO_ROOT)
     p_xfeed.add_argument("--pythonw", type=Path, default=DEFAULT_PYTHONW)
+    p_xfeed.add_argument("--log-path", type=Path, default=X_FEED_KEEPALIVE_LOG)
 
     p_neo = sub.add_parser("neo-health", help="Check/cold-start BrowserOS Neo (dry-run by default)")
     p_neo.add_argument("--apply", action="store_true", help="Permit cold-start ONLY when process & ports are down")
@@ -63,6 +117,7 @@ def main(argv: list[str] | None = None) -> int:
     p_neo.add_argument("--config-path", type=Path, default=None)
     p_neo.add_argument("--keepalive-lock-path", type=Path, default=DEFAULT_NEO_KEEPALIVE_LOCK)
     p_neo.add_argument("--stop-path", type=Path, default=DEFAULT_NEO_STOP)
+    p_neo.add_argument("--log-path", type=Path, default=NEO_KEEPALIVE_LOG)
 
     p_status = sub.add_parser("status", help="Strictly read-only combined X_List_Feed + BrowserOS Neo status")
     p_status.add_argument("--x-cdp-port", type=int, default=DEFAULT_X_FEED_CDP_PORT)
@@ -108,6 +163,7 @@ def main(argv: list[str] | None = None) -> int:
             python_exe=args.pythonw,
             cdp_port=args.cdp_port,
         )
+        record_result(args.log_path, "x-feed", result)
     elif args.command == "neo-health":
         dry_run = (not args.apply) or args.dry_run
         result = recover_browseros_neo(
@@ -118,6 +174,7 @@ def main(argv: list[str] | None = None) -> int:
             cdp_port=args.cdp_port,
             mcp_endpoint=args.mcp_endpoint,
         )
+        record_result(args.log_path, "neo-health", result)
     else:
         result = {
             "x_list_feed": status_x_list_feed(
@@ -138,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
         }
 
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    return 0
+    return 0 if args.command == "status" else exit_code_for(result)
 
 
 if __name__ == "__main__":

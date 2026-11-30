@@ -149,14 +149,18 @@ def test_discovery_cdp_unavailable_after_prior_attach_preserves_target_id_and_he
     assert heal["method"] == "http" and heal["state"] == "TAB_REPLACED"
     assert heal["old_target_id"] == "list" and heal["new_target_id"] == "fresh-1"
     assert "CDP_TARGET_DISCOVERY" in str(heal["before_list_detail"])
-    assert heal["closed_target_ids"] == ["list"]
+    # R4B #3 (30 Nov 2026): with /json/list down the old tab's page is unknown (it may be the
+    # sign-in page Jim is using), so the heal closes nothing.
+    assert "closed_target_ids" not in heal
     assert h.capture.preferred_target_id == "fresh-1" and h.capture.last_list_target_id == "fresh-1"
-    assert {row["id"] for row in cdp.pages} == {"fresh-1", "unrelated"}
+    assert {row["id"] for row in cdp.pages} == {"fresh-1", "list", "unrelated"}
 
-    # Discovery recovers -> next tick attaches to "fresh-1" cleanly and resets streak.
+    # Discovery recovers -> next tick attaches to "fresh-1"; the orphan pass, which sees the
+    # old tab is a list page, closes it then.
     cdp.discovery_error = None
     t3 = h.tick(45)
     assert t3["state"] == "CAPTURED" and t3["target_id"] == "fresh-1" and h.runner.failure_streak == 0
+    assert {row["id"] for row in cdp.pages} == {"fresh-1", "unrelated"}
 
 
 def test_discovery_cdp_unavailable_escalates_from_failed_http_to_browser_heal_at_streak_3(tmp_path):
@@ -174,15 +178,16 @@ def test_discovery_cdp_unavailable_escalates_from_failed_http_to_browser_heal_at
     assert t2["tab_replacement"]["method"] == "http"
     assert t2["tab_replacement"]["state"] == "TAB_REPLACEMENT_FAILED"
 
-    t3 = h.tick(45)  # streak=3 -> browser WS Target.createTarget succeeds and closes "list", P1 raised
+    t3 = h.tick(45)  # streak=3 -> browser WS Target.createTarget succeeds, P1 raised; nothing closed blind
     heal3 = t3["tab_replacement"]
     assert heal3["method"] == "browser" and heal3["state"] == "TAB_REPLACED"
-    assert heal3["new_target_id"] == "browser-1" and heal3["closed_target_ids"] == ["list"]
+    assert heal3["new_target_id"] == "browser-1" and "closed_target_ids" not in heal3
     assert t3["p1_event"] == "RAISED"
 
     cdp.discovery_error = None
     t4 = h.tick(60)
     assert t4["state"] == "CAPTURED" and t4["target_id"] == "browser-1" and t4["p1_event"] == "CLEARED"
+    assert "list" not in {row["id"] for row in cdp.pages}  # closed by the orphan pass once seen
 
 
 def test_cold_start_discovery_unavailable_with_no_known_list_tab_still_avoids_blind_tab_creation(tmp_path):

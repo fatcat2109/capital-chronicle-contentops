@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -55,10 +56,48 @@ EDITORIAL_AGENTS = {
     "claude": {"owner": "NATIVE_CLAUDE_CODE", "assignments": CLAUDE_ROLE_ASSIGNMENTS,
                "surfaces": frozenset({CLAUDE_EDITORIAL_SURFACE})},
 }
-# CC-855 / Decision 184: Fri 04 Dec 2026 00:00 GMT+7 == 2026-12-03T17:00:00Z permanent Claude Code sunset.
+# CC-855 / Decision 184: Fri 04 Dec 2026 00:00 GMT+7 == 2026-12-03T17:00:00Z Claude Code sunset.
+# Ops Product, 30 Nov 2026: Jim said on 26 Nov he may keep Claude Code after 4 Dec on a smaller
+# plan, so the cut-off is one runtime setting, read by claude_sunset_utc(). CLAUDE_SUNSET_UTC is
+# only its default, used when the setting file is absent or unreadable.
 CLAUDE_SUNSET_UTC = datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc)
+CLAUDE_SUNSET_FILE = Path(r"A:\Capital Chronicle\Runtime\ContentOps\control\claude_sunset.json")
+_LIVE_CLAUDE_SUNSET_FILE = CLAUDE_SUNSET_FILE
 CLAUDE_SUNSET_ENV = "CC_CLAUDE_SUNSET_ACTIVE"
 CLAUDE_EDITORIAL_AGENT_RETIRED = "CLAUDE_EDITORIAL_AGENT_RETIRED_CC855"
+
+
+def claude_sunset_utc(path: str | Path | None = None) -> datetime | None:
+    """The Claude editorial cut-off (UTC), or None when the setting says there is none.
+
+    The one setting is the optional runtime file ``CLAUDE_SUNSET_FILE``:
+    ``{"sunset_at_utc": "<ISO time with offset>"}`` moves the cut-off and
+    ``{"sunset_at_utc": null}`` removes it. When the file is absent, unreadable, not an
+    object, lacks the key, or holds anything other than null or an aware ISO time, the
+    default ``CLAUDE_SUNSET_UTC`` (2026-12-03T17:00:00Z) stands. A test never reads the
+    live file (the ``suspended_routes`` convention).
+    """
+    source = Path(path) if path is not None else Path(CLAUDE_SUNSET_FILE)
+    if path is None and source == _LIVE_CLAUDE_SUNSET_FILE and "_pytest" in sys.modules:
+        return CLAUDE_SUNSET_UTC
+    try:
+        value = json.loads(source.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return CLAUDE_SUNSET_UTC
+    if not isinstance(value, Mapping) or "sunset_at_utc" not in value:
+        return CLAUDE_SUNSET_UTC
+    raw = value["sunset_at_utc"]
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        return CLAUDE_SUNSET_UTC
+    try:
+        parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return CLAUDE_SUNSET_UTC
+    if parsed.tzinfo is None:
+        return CLAUDE_SUNSET_UTC  # a time without an offset is ambiguous: keep the default
+    return parsed.astimezone(timezone.utc)
 
 
 def _parse_utc_moment(value: datetime | str | None) -> datetime:
@@ -81,12 +120,13 @@ def claude_sunset_active(
     env: Mapping[str, str] | None = None,
     force: bool = False,
 ) -> bool:
-    """True when the CC-855 Claude sunset is active (explicit flag/env or UTC clock >= 2026-12-03T17:00:00Z)."""
+    """True when the CC-855 Claude sunset is active (explicit flag/env, or UTC clock >= claude_sunset_utc())."""
     if force:
         return True
     if env is not None and str(env.get(CLAUDE_SUNSET_ENV, "")).strip().lower() in {"1", "true", "yes", "on"}:
         return True
-    return _parse_utc_moment(now) >= CLAUDE_SUNSET_UTC
+    cutoff = claude_sunset_utc()
+    return cutoff is not None and _parse_utc_moment(now) >= cutoff
 
 
 def assert_new_editorial_agent_allowed(
@@ -828,11 +868,12 @@ class NativeDesktopTurn:
         registered = store.get_outbox_message("native-operation-binding-" + sha256_of(run_id))
         registered_payload = json.loads(registered["payload"]) if registered else None
         # CC-300 / CC-855: every turn reads the one registered binding. Historical CLAUDE_CODE_SESSION
-        # bindings from before CLAUDE_SUNSET_UTC remain replayable; post-sunset Claude bindings fail closed.
+        # bindings from before claude_sunset_utc() remain replayable; post-sunset Claude bindings fail closed.
         self.editorial_agent = editorial_agent_of(registered_payload)
         if (self.editorial_agent == "claude" and isinstance(registered_payload, Mapping)
                 and registered_payload.get("cutoff_utc")):
-            if _parse_utc_moment(registered_payload["cutoff_utc"]) >= CLAUDE_SUNSET_UTC:
+            sunset = claude_sunset_utc()
+            if sunset is not None and _parse_utc_moment(registered_payload["cutoff_utc"]) >= sunset:
                 raise ValueError(CLAUDE_EDITORIAL_AGENT_RETIRED)
         if self.manual_candidate:
             if not registered:

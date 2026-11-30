@@ -53,9 +53,16 @@ DUE_LOCAL = time(19, 0)
 DEFAULT_ROLLOUT = ROOT / "config" / "native_desktop_rollout_v1.json"
 CLI = "scripts/run_native_desktop_editorial.py"
 
-# Fri 04 Dec 2026 00:00 GMT+7 == 2026-12-03T17:00:00Z (CC-855 permanent Claude Code sunset).
-CLAUDE_SUNSET_UTC = datetime(2026, 12, 3, 17, 0, tzinfo=timezone.utc)
 DEFAULT_DRIVER = "python-neo"
+
+
+def claude_sunset_utc() -> datetime | None:
+    """CC-855 Claude cut-off, read from its one setting (``native_desktop_editorial_v1.claude_sunset_utc``:
+    runtime file ``control\\claude_sunset.json``, default 2026-12-03T17:00:00Z). This route has no
+    Claude driver; the preflight reports the cut-off in force."""
+    from live_contentops.native_desktop_editorial_v1 import claude_sunset_utc as setting
+
+    return setting()
 
 ROUTE_PROFILES: dict[str, dict[str, str | None]] = {
     "python-neo": {
@@ -104,6 +111,7 @@ _SCHEDULED_INVOCATION_PREFIXES = tuple(
 
 DEFAULT_LOCK_PATH = Path(r"A:\Capital Chronicle\Runtime\ContentOps\locks\cc143_digest_1900.lock")
 DEFAULT_STOP_PATH = Path(r"A:\Capital Chronicle\Runtime\ContentOps\control\digest-1900.stop")
+LIVE_CONTROL_ROOT = Path(r"A:\Capital Chronicle\Runtime\ContentOps\control")
 DEFAULT_NEO_ENDPOINT = "http://127.0.0.1:9010/mcp"
 DEFAULT_NEO_GROUP = "Capital Chronicle/CC-143 digest"
 MAX_REQUESTS_PER_RUN = 8
@@ -203,9 +211,46 @@ def _commands(rollout_arg: str, invocation_id: str, *, driver: str = DEFAULT_DRI
                             "observation_source": profile["observation_source"]}}
 
 
+def _same_path(a: Path, b: Path) -> bool:
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except OSError:
+        return str(a) == str(b)
+
+
+def pause_blockers(*, control_root: Path | None = None, stop_path: Path | None = DEFAULT_STOP_PATH) -> list[str]:
+    """R1 P2-1 (Ops Product, 30 Nov 2026): the rule the Claude 19:00 task kept, now in code.
+
+    The route holds while any ``control\\pause-*\\manifest.json`` has no sibling
+    ``restored.json`` (the restore writes it there), and while its stop file exists.
+    Marker existence is authoritative; the manifest's text is not parsed. A test never
+    reads the live control folder or the live stop file (as ``suspended_routes``).
+    """
+    from live_contentops import llm_operator_control_v1 as llm_control
+
+    root = Path(control_root if control_root is not None else llm_control.RUNTIME_CONTROL_ROOT)
+    testing = "_pytest" in sys.modules
+    blockers: list[str] = []
+    if not (testing and _same_path(root, LIVE_CONTROL_ROOT)):
+        try:
+            manifests = sorted(root.glob("pause-*/manifest.json"))
+        except OSError:
+            manifests = None
+        if manifests is None:
+            blockers.append("JIM_PAUSE_STATE_UNREADABLE")
+        else:
+            blockers.extend("JIM_PAUSE_NOT_RESTORED:" + m.parent.name for m in manifests
+                            if not (m.parent / "restored.json").is_file())
+    if (stop_path is not None and not (testing and _same_path(stop_path, DEFAULT_STOP_PATH))
+            and Path(stop_path).is_file()):
+        blockers.append("STOP_SENTINEL_ACTIVE")
+    return blockers
+
+
 def preflight(rollout_path: Path, *, now: datetime | None = None,
-              native_invocation_id: str | None = None, driver: str = DEFAULT_DRIVER) -> dict:
-    """Reads only: SELECTs on the production store, the rollout, the pause marker and the feed."""
+              native_invocation_id: str | None = None, driver: str = DEFAULT_DRIVER,
+              stop_path: Path | None = DEFAULT_STOP_PATH) -> dict:
+    """Reads only: SELECTs on the production store, the rollout, the pause markers and the feed."""
     from live_contentops.durable_operational_store_v1 import ContentOpsDurableStore
     from live_contentops.llm_operator_control_v1 import llm_operator_pause_active
     from live_contentops.native_desktop_publication_v1 import live_publication_policy
@@ -220,6 +265,8 @@ def preflight(rollout_path: Path, *, now: datetime | None = None,
     if profile.get("model"):
         result["configured_model"] = profile["model"]
         result["configured_reasoning_effort"] = profile["reasoning_effort"]
+    sunset = claude_sunset_utc()
+    result["claude_sunset_at_utc"] = sunset.isoformat() if sunset is not None else None
     blockers = []
     rollout = json.loads(Path(rollout_path).read_bytes())
     try:
@@ -231,6 +278,7 @@ def preflight(rollout_path: Path, *, now: datetime | None = None,
         blockers.append("EXACT_PRODUCTION_DIGEST_STORE_REQUIRED")
     if llm_operator_pause_active():
         blockers.append("LLM_OPERATOR_PAUSED")
+    blockers.extend(pause_blockers(stop_path=stop_path))
     if not DEFAULT_FEED.is_file():
         blockers.append("CONFIRMED_PUBLICATION_FEED_MISSING")
     mode = _operating_mode(store_path) if store_path.is_file() else "STORE_MISSING"
@@ -528,7 +576,8 @@ def _call_prepare_daily_digest(prepare_fn, store, feed_path, *, now: datetime):
 
 
 def resume(rollout_path: Path, native_invocation_id: str, *, now: datetime | None = None,
-           driver: str = DEFAULT_DRIVER, run_empty_readback: bool = True) -> dict:
+           driver: str = DEFAULT_DRIVER, run_empty_readback: bool = True,
+           stop_path: Path | None = DEFAULT_STOP_PATH) -> dict:
     """The CLI's digest-resume through the same owners, guarded against an early wake.
     It never begins a request: only digest-tool-begin claims, and only the active driver acts."""
     from live_contentops.durable_operational_store_v1 import ContentOpsDurableStore
@@ -542,6 +591,11 @@ def resume(rollout_path: Path, native_invocation_id: str, *, now: datetime | Non
     if due["state"] == "NOT_YET_DUE":
         return {"item": "CC-143", "route": profile["route"], "driver": profile["driver"],
                 "route_state": "NOT_YET_DUE", **due, "public_write_performed": False}
+    held = pause_blockers(stop_path=stop_path)
+    if held:
+        # Before the digest owner freezes or continues anything (it writes the store).
+        return {"item": "CC-143", "route": profile["route"], "driver": profile["driver"],
+                "route_state": "BLOCKED", **due, "blockers": held, "public_write_performed": False}
     rollout = json.loads(Path(rollout_path).read_bytes())
     live_publication_policy(rollout)
     if Path(rollout["store_path"]).resolve() != PRODUCTION_STORE.resolve():
@@ -1301,6 +1355,21 @@ def run_digest_1900(
             "checked_at_utc": now.isoformat(),
         }
 
+    # R1 P2-1: while Jim's pause holds, a real run does nothing more: no lock, no run
+    # folder, no store read or write and no evening readback (the Claude task's rule).
+    # The dry run stays available; it writes only inside its scratch copy.
+    held = [] if is_dry_run else pause_blockers(stop_path=None)
+    if held:
+        return {
+            "item": "CC-143",
+            "route": profile["route"],
+            "driver": profile["driver"],
+            "route_state": "JIM_PAUSE_NOT_RESTORED",
+            "blockers": held,
+            "public_write_performed": False,
+            "checked_at_utc": now.isoformat(),
+        }
+
     with _single_instance_lock(lock_path) as acquired:
         if not acquired:
             return {
@@ -1346,7 +1415,7 @@ def run_digest_1900(
             return candidate, default_invocation_id(instant, driver=driver)
 
         run_dir, invocation_id = _make_run_dir(now)
-        pre = preflight(rollout_path, now=now, native_invocation_id=invocation_id, driver=driver)
+        pre = preflight(rollout_path, now=now, native_invocation_id=invocation_id, driver=driver, stop_path=stop_path)
         _save_json(run_dir / "01-preflight.json", pre)
 
         if pre["route_state"] in {"NOT_YET_DUE", "BLOCKED"}:
@@ -1461,7 +1530,7 @@ def run_digest_1900(
         if should_catch_up:
             catch_now = now + timedelta(seconds=1)
             inv_2_probe = default_invocation_id(catch_now, driver=driver)
-            pre2 = preflight(rollout_path, now=catch_now, native_invocation_id=inv_2_probe, driver=driver)
+            pre2 = preflight(rollout_path, now=catch_now, native_invocation_id=inv_2_probe, driver=driver, stop_path=stop_path)
             if pre2["route_state"] in {"NOT_YET_DUE", "BLOCKED"}:
                 # D-M2: honor pause/blockers before launching catch-up Pass 2.
                 blocker = pre2["blockers"][0] if pre2.get("blockers") else pre2["route_state"]
@@ -1481,7 +1550,7 @@ def run_digest_1900(
 
                 run_dir_2, inv_2 = _make_run_dir(catch_now)
                 if inv_2 != inv_2_probe:
-                    pre2 = preflight(rollout_path, now=catch_now, native_invocation_id=inv_2, driver=driver)
+                    pre2 = preflight(rollout_path, now=catch_now, native_invocation_id=inv_2, driver=driver, stop_path=stop_path)
                 _save_json(run_dir_2 / "01-preflight.json", pre2)
                 pass2, requests_used = _execute_python_neo_pass(
                     rollout_path=rollout_path,
@@ -1582,11 +1651,12 @@ def main(argv=None) -> int:
         elif args.command == "preflight":
             if args.now:
                 parser.error("preflight uses the real clock")
-            result = preflight(args.rollout, native_invocation_id=args.native_invocation_id, driver=args.driver)
+            result = preflight(args.rollout, native_invocation_id=args.native_invocation_id, driver=args.driver,
+                               stop_path=args.stop_path)
         elif args.command == "resume":
             if args.now or not args.native_invocation_id:
                 parser.error("resume uses the real clock and needs the preflight's --native-invocation-id")
-            result = resume(args.rollout, args.native_invocation_id, driver=args.driver)
+            result = resume(args.rollout, args.native_invocation_id, driver=args.driver, stop_path=args.stop_path)
         else:
             if not args.scratch:
                 parser.error("dry-run requires --scratch")

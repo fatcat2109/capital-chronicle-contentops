@@ -813,7 +813,8 @@ class MinuteCapture:
 
     def heal_target(self, target_id: str, *, method: str = "http") -> dict[str, Any]:
         """Open a fresh list tab, adopt it even if its reply came late, then close the failed tab and
-        every other list tab, so exactly one stays. ``method`` "http" uses /json/new, "browser" the
+        every other list tab, so exactly one stays (only tabs seen on a list page; with /json/list
+        down nothing is closed). ``method`` "http" uses /json/new, "browser" the
         browser target's Target.createTarget (the second step of the self-heal)."""
         result: dict[str, Any] = {"state": "TAB_REPLACEMENT_FAILED", "method": method, "old_target_id": target_id,
                                   "attempted_utc": _iso(self.now_fn())}
@@ -862,11 +863,12 @@ class MinuteCapture:
                 self.last_list_target_id = new_id
             if login:
                 return {**result, "state": "REAUTH_REQUIRED", "detail": "LOGIN_REDIRECT_OBSERVED"}
-            if before_list_ok:
-                stale = [str(row.get("id") or "") for row in before
-                         if _is_list_url(row.get("url")) and str(row.get("id") or "") != new_id]
-            else:
-                stale = [target_id] if target_id and target_id != new_id else []
+            # R4B #3 (30 Nov 2026): close only tabs seen on a list page. When /json/list
+            # failed, the old tab's page is unknown: it may be the X sign-in page Jim is
+            # using, so nothing is closed here. The orphan pass at the next attach closes
+            # leftover list tabs once listing works again.
+            stale = [str(row.get("id") or "") for row in before
+                     if _is_list_url(row.get("url")) and str(row.get("id") or "") != new_id] if before_list_ok else []
             closed, failed = self._close_targets(stale, method=method)
             if closed:
                 result["closed_target_ids"] = closed

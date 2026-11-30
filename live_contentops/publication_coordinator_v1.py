@@ -42,6 +42,8 @@ RECONCILED_PUBLIC_OBJECT_CONTENT_INCOMPLETE = (
 )
 DERIVATIVE_EXPIRED_STALE_NO_WRITE = "DERIVATIVE_EXPIRED_STALE_NO_WRITE"
 PLAN_PAGE_EXPIRED_STALE_NO_WRITE = "PLAN_PAGE_EXPIRED_STALE_NO_WRITE"
+# R1 P2-2: an API route held by the routes file; nothing claimed, the copy stays owed.
+ROUTE_SUSPENDED_HELD = "ROUTE_SUSPENDED_HELD"
 _PLAN_PAGE_TERMINAL_PARENT_STATUSES = frozenset({
     PLAN_PAGE_EXPIRED_STALE_NO_WRITE,
     DERIVATIVE_EXPIRED_STALE_NO_WRITE,
@@ -3529,6 +3531,22 @@ class DurablePublicationCoordinator:
                     "public_object_url": existing.get("public_object_url"),
                     "reconciliation_status": reconciliation_status,
                 }
+            # R1 P3-2 / R3 #8 (30 Nov 2026): the plan-page staleness rule also runs before
+            # any retry of a Substack plan page (explicit RECONCILED_ABSENT retry, reopened
+            # route or repaired composer), so a proven-absent old page never goes out late.
+            # It writes nothing; an in-flight native return is still consumed.
+            if (not native_pending_resume and destination == "substack"
+                    and intent.get("plan_analysis_page")):
+                stale_plan, stale_reason = self._substack_plan_page_is_stale(message, intent)
+                if stale_plan:
+                    return {
+                        "destination": destination,
+                        "status": "RETRY_BLOCKED_PLAN_PAGE_STALE",
+                        "reason_code": stale_reason or "SUBSTACK_PLAN_EXPIRED",
+                        "dispatch_status": str(existing["status"]),
+                        "publish_called": False,
+                        "public_write_performed": False,
+                    }
             if destination == "substack" and not native_pending_resume:
                 intent = {**intent, "recovery_public_object_id": recovery_object_id}
             elif threads_reply_recovery:
@@ -3581,6 +3599,18 @@ class DurablePublicationCoordinator:
         mode = "AUTONOMOUS_DEFAULT" if native_pending_resume else self._mode()
         if mode != "AUTONOMOUS_DEFAULT":
             return {"destination": destination, "status": f"WRITE_BLOCKED_{mode}", "publish_called": False}
+        # R1 P2-2 (Ops Product, 30 Nov 2026): the routes file holds every transport, not only
+        # Neo. An API route (Telegram, Discord, Facebook, Instagram, Threads) that the routes
+        # file names makes no adapter call and changes no row, fresh copy or retry alike, so
+        # an owed result stays owed (decision 106) until the route reopens. Neo routes keep
+        # their own barrier above and in the handoff.
+        if registration.transport_type != "BROWSEROS_NEO_MCP":
+            from live_contentops.neo_destination_handoff_v1 import suspended_routes
+            route_cause = suspended_routes().get(destination)
+            if route_cause:
+                return {"destination": destination, "status": ROUTE_SUSPENDED_HELD,
+                        "reason_code": route_cause, "publish_called": False,
+                        "public_write_performed": False}
         # Jim's decision 83: no copy or link to the preview or any other host, on any destination.
         from live_contentops.preview_link_guard_v1 import find_forbidden_link, posted_values, refusal
         forbidden = find_forbidden_link(*posted_values(intent, canonical_url))
